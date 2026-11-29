@@ -1175,6 +1175,43 @@ EOF
     local rl; rl=$(grep -nF 'Обязательная проверка обновления' "$ROOT/xray-manager-subscription.sh" | tail -1)
     assert_contains "renew failure aborts installation" 'die' "$rl"
     assert_not_contains "renew failure is not just a warning" 'ВНИМАНИЕ: certbot renew' "$inst"
+
+    # v7.2: no autostart by default; services are driven from the colored menu.
+    assert_contains "installer asks about autostart" 'Запустить выбранные службы сразу после установки' "$inst"
+    assert_contains "installer has explicit no-start branch" 'Службы НЕ запущены' "$inst"
+    local menu; menu=$(cat "$ROOT/xray-menu-new.sh")
+    assert_contains "menu has colored header" '\033' "$menu"
+    assert_contains "menu can start services" 'startservices' "$menu"
+    assert_contains "menu can stop services" 'stopservices' "$menu"
+    assert_contains "menu can show status" 'servicestatus' "$menu"
+    assert_contains "menu has cascade enable" 'setcascade' "$menu"
+    assert_contains "menu has cascade disable" 'unsetcascade' "$menu"
+    local core_src; core_src=$(cat "$CORE")
+    assert_contains "menu start command is defined" 'startservices()' "$core_src"
+    assert_contains "menu stop command is defined" 'stopservices()' "$core_src"
+    assert_contains "menu status command is defined" 'servicestatus()' "$core_src"
+    cat > "$stub/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$d/syscall.log"
+[ "\$1" = is-active ] && printf 'active\n'
+exit 0
+EOF
+    chmod +x "$stub/systemctl"
+    : > "$d/syscall.log"
+    SEL_TCP=1 SEL_XHTTP=1 SEL_HY2=1 SUBS_DOMAIN=vpn.example.com \
+      PATH="$sp:$PATH" start_selected_services >/dev/null 2>&1 || true
+    assert_contains "menu start enables xray" 'enable --now xray' "$(cat "$d/syscall.log")"
+    assert_contains "menu start enables Hysteria2" 'enable --now hysteria-server' "$(cat "$d/syscall.log")"
+    assert_contains "menu start enables nginx for subscriptions" 'enable --now nginx' "$(cat "$d/syscall.log")"
+    printf 'vpn.example.com\n' > "$d/subs-domain"
+    : > "$d/syscall.log"
+    SUBS_DOMAIN='' SUBS_DOMAIN_FILE="$d/subs-domain" SEL_HY2=0 SEL_XHTTP=0 SEL_TCP=1 \
+      PATH="$sp:$PATH" start_selected_services >/dev/null 2>&1 || true
+    assert_contains "menu start reads subscription domain file" 'enable --now nginx' "$(cat "$d/syscall.log")"
+    : > "$d/syscall.log"
+    PATH="$sp:$PATH" stop_selected_services >/dev/null 2>&1 || true
+    assert_contains "menu stop stops xray" 'stop xray' "$(cat "$d/syscall.log")"
+    assert_contains "menu stop stops Hysteria2" 'stop hysteria-server' "$(cat "$d/syscall.log")"
     rm -rf "$d"
 }
 

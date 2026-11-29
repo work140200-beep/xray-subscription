@@ -659,6 +659,46 @@ wait_for_tls_endpoint() {
     return 1
 }
 
+# v7.2: services are NOT started by the installer unless the operator says so.
+# These helpers are called from the interactive xray-menu after installation.
+service_status() {
+    local s
+    for s in xray hysteria-server nginx certbot.timer; do
+        printf '%s=%s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
+    done
+}
+
+start_selected_services() {
+    local rc=0 subs=""
+    if [[ "${SEL_TCP:-0}" == 1 || "${SEL_XHTTP:-0}" == 1 ]]; then
+        systemctl enable --now xray >/dev/null 2>&1 || rc=1
+    fi
+    if [[ "${SEL_HY2:-0}" == 1 ]]; then
+        systemctl enable --now hysteria-server >/dev/null 2>&1 || rc=1
+    fi
+    subs="${SUBS_DOMAIN:-}"
+    [[ -n "$subs" ]] || subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
+    if [[ -n "$subs" ]]; then
+        systemctl enable --now nginx >/dev/null 2>&1 || rc=1
+    fi
+    service_status
+    return "$rc"
+}
+
+stop_selected_services() {
+    local svc
+    for svc in hysteria-server xray nginx; do
+        systemctl stop "$svc" >/dev/null 2>&1 || true
+    done
+    service_status
+    return 0
+}
+
+# Menu command names (the generated xray-menu calls these verbatim).
+startservices() { start_selected_services; }
+stopservices() { stop_selected_services; }
+servicestatus() { service_status; }
+
 # existing-webroot: never create or reload a web server. Require that an
 # already-configured nginx/Apache vhost serves both the subscription domain
 # and the subscription webroot. We only READ configs; foreign sites are never

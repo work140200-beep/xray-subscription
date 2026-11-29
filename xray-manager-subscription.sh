@@ -770,6 +770,46 @@ wait_for_tls_endpoint() {
     return 1
 }
 
+# v7.2: services are NOT started by the installer unless the operator says so.
+# These helpers are called from the interactive xray-menu after installation.
+service_status() {
+    local s
+    for s in xray hysteria-server nginx certbot.timer; do
+        printf '%s=%s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
+    done
+}
+
+start_selected_services() {
+    local rc=0 subs=""
+    if [[ "${SEL_TCP:-0}" == 1 || "${SEL_XHTTP:-0}" == 1 ]]; then
+        systemctl enable --now xray >/dev/null 2>&1 || rc=1
+    fi
+    if [[ "${SEL_HY2:-0}" == 1 ]]; then
+        systemctl enable --now hysteria-server >/dev/null 2>&1 || rc=1
+    fi
+    subs="${SUBS_DOMAIN:-}"
+    [[ -n "$subs" ]] || subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
+    if [[ -n "$subs" ]]; then
+        systemctl enable --now nginx >/dev/null 2>&1 || rc=1
+    fi
+    service_status
+    return "$rc"
+}
+
+stop_selected_services() {
+    local svc
+    for svc in hysteria-server xray nginx; do
+        systemctl stop "$svc" >/dev/null 2>&1 || true
+    done
+    service_status
+    return 0
+}
+
+# Menu command names (the generated xray-menu calls these verbatim).
+startservices() { start_selected_services; }
+stopservices() { stop_selected_services; }
+servicestatus() { service_status; }
+
 # existing-webroot: never create or reload a web server. Require that an
 # already-configured nginx/Apache vhost serves both the subscription domain
 # and the subscription webroot. We only READ configs; foreign sites are never
@@ -2045,6 +2085,13 @@ note "  Firewall (показать администратору, не включ
 [[ "$SEL_HY2" == 1 ]] && note "    ufw allow ${HY2_PORT}/udp comment 'Hysteria2'"
 note "    ufw allow 80/tcp comment 'Let's Encrypt HTTP-01'"
 
+# v7.2: nothing is started unless the operator explicitly asks for it here.
+note ""
+read -rp "Запустить выбранные службы сразу после установки? [y/N]: " AUTO_ANS
+AUTOSTART_SERVICES=0
+[[ "$AUTO_ANS" == "y" || "$AUTO_ANS" == "Y" ]] && AUTOSTART_SERVICES=1
+note "Автозапуск служб после установки: $([[ "$AUTOSTART_SERVICES" == 1 ]] && printf 'да' || printf 'нет — запуск из xray-menu')"
+
 # =============================================================================
 # ШАГ 7. Бэкап и явное подтверждение ( destructives — только после ответа )
 # =============================================================================
@@ -2714,13 +2761,17 @@ set -u
 source /usr/local/etc/xray/lib.sh
 load_settings_from_file
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
-print_item() { printf '  %2d) %-16s %s\n' "$1" "$2" "$3"; }
+RED=$'\033[31m'; GREEN=$'\033[32m'; CYAN=$'\033[36m'; YELLOW=$'\033[33m'; NC=$'\033[0m'
+print_item() { printf '  %s%2d)%s %s%-16s%s %s\n' "$CYAN" "$1" "$NC" "$GREEN" "$2" "$NC" "$3"; }
 while true; do
-    printf '\n===== Xray / Hysteria2 =====\n'
-    printf 'Домен: %s | Защита: %s\n' "${DOMAIN:-?}" "${SECURITY:-?}"
+    printf '\n%s===== Xray / Hysteria2 =====%s\n' "$CYAN" "$NC"
+    printf '%sДомен:%s %s | %sЗащита:%s %s\n' "$YELLOW" "$NC" "${DOMAIN:-?}" "$YELLOW" "$NC" "${SECURITY:-?}"
     n=0
     declare -a CMDS=()
-    add() { n=$((n+1)); printf '  %2d) %-16s %s\n' "$n" "$1" "$2"; CMDS+=("$1"); }
+    add() { n=$((n+1)); print_item "$n" "$1" "$2"; CMDS+=("$1"); }
+    add startservices 'запустить выбранные службы'
+    add stopservices 'остановить выбранные службы'
+    add servicestatus 'статус служб'
     add mainuser 'ссылки основного пользователя'
     add newuser 'создать пользователя'
     add rmuser 'удалить пользователя'
@@ -2740,13 +2791,13 @@ while true; do
     if [[ "${SEL_HY2:-0}" == 1 ]]; then add hy2restart 'перезапустить Hysteria2'; fi
     add setdomain 'сменить домен и сертификат'
     add fixcert 'перевыпустить сертификат'
-    printf '   0) выход\n'
+    printf '  %s0)%s выход\n' "$CYAN" "$NC"
     read -rp 'Ваш выбор: ' choice
     [[ "$choice" == "0" ]] && exit 0
     if [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "$n" ]]; then
         "${CMDS[$((choice-1))]}"
     else
-        printf 'Неизвестный пункт.\n'
+        printf '%sНеизвестный пункт.%s\n' "$RED" "$NC"
     fi
 done
 MENU_EOF
@@ -2859,41 +2910,52 @@ fi
 # ШАГ 10-11. Запуск и диагностика
 # =============================================================================
 note ""
-note "===== Запуск служб ====="
-if [[ "$SEL_HY2" == 1 ]]; then
-    systemctl enable hysteria-server >/dev/null 2>&1 || true
-    systemctl restart hysteria-server || die "Не удалось запустить hysteria-server."
-fi
-if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
-    systemctl enable xray >/dev/null 2>&1 || true
-    systemctl restart xray || die "Не удалось запустить xray."
-fi
-# Only services whose transports were NOT selected are disabled.
-while IFS= read -r svc; do
-    [[ -n "$svc" ]] || continue
-    systemctl disable --now "$svc" >/dev/null 2>&1 || true
-done < <(services_to_disable "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2")
-systemctl is-active --quiet nginx 2>/dev/null || { [[ "$ACME_MODE" == "existing-webroot" ]] || systemctl restart nginx || true; }
+if [[ "$AUTOSTART_SERVICES" == 1 ]]; then
+    note "===== Запуск служб ====="
+    if [[ "$SEL_HY2" == 1 ]]; then
+        systemctl enable hysteria-server >/dev/null 2>&1 || true
+        systemctl restart hysteria-server || die "Не удалось запустить hysteria-server."
+    fi
+    if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
+        systemctl enable xray >/dev/null 2>&1 || true
+        systemctl restart xray || die "Не удалось запустить xray."
+    fi
+    # Only services whose transports were NOT selected are disabled.
+    while IFS= read -r svc; do
+        [[ -n "$svc" ]] || continue
+        systemctl disable --now "$svc" >/dev/null 2>&1 || true
+    done < <(services_to_disable "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2")
+    systemctl is-active --quiet nginx 2>/dev/null || { [[ "$ACME_MODE" == "existing-webroot" ]] || systemctl restart nginx || true; }
 
-note ""
-note "===== Диагностика ====="
-# Verification connects from THIS host to the public IP (a local probe via a
-# public address) — it is NOT an independent external scan. The report says so.
-if [[ "$SECURITY" == "tls" && ( "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ) ]]; then
-    VERIFY_PORTS=$(tls_verify_ports "$SEL_TCP" "$SEL_XHTTP" "$TCP_PORT" "$XHTTP_PORT") \
-        || die "${CORE_ERR:-Не удалось собрать порты для проверки TLS.}"
-    for VERIFY_PORT in $VERIFY_PORTS; do
-        # P1-8: give the freshly restarted Xray a moment to bind the port.
-        wait_for_tls_endpoint "$PUBLIC_IP" "$VERIFY_PORT" "$DOMAIN" \
-            || core_err "Endpoint $PUBLIC_IP:$VERIFY_PORT не поднялся за 10 попыток."
-        verify_external_tls "$PUBLIC_IP" "$VERIFY_PORT" "$DOMAIN" "$DOMAIN" \
-            || die "Внешняя проверка TLS не прошла: SNI/SAN/срок/издатель/чужой SNI."
-        note "Локальная проверка TLS через публичный IP $PUBLIC_IP:$VERIFY_PORT (SNI=$DOMAIN) пройдена. Это не независимое внешнее сканирование."
-    done
-fi
-
-if [[ -n "$SUBS_DOMAIN" ]]; then
-    "$BIN_DIR/xrayctl" setsubdomain "$SUBS_DOMAIN" || note "Не удалось настроить домен подписок — повторите: setsubdomain $SUBS_DOMAIN"
+    note ""
+    note "===== Диагностика ====="
+    # Verification connects from THIS host to the public IP (a local probe via a
+    # public address) — it is NOT an independent external scan. The report says so.
+    if [[ "$SECURITY" == "tls" && ( "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ) ]]; then
+        VERIFY_PORTS=$(tls_verify_ports "$SEL_TCP" "$SEL_XHTTP" "$TCP_PORT" "$XHTTP_PORT") \
+            || die "${CORE_ERR:-Не удалось собрать порты для проверки TLS.}"
+        for VERIFY_PORT in $VERIFY_PORTS; do
+            # P1-8: give the freshly restarted Xray a moment to bind the port.
+            wait_for_tls_endpoint "$PUBLIC_IP" "$VERIFY_PORT" "$DOMAIN" \
+                || core_err "Endpoint $PUBLIC_IP:$VERIFY_PORT не поднялся за 10 попыток."
+            verify_external_tls "$PUBLIC_IP" "$VERIFY_PORT" "$DOMAIN" "$DOMAIN" \
+                || die "Внешняя проверка TLS не прошла: SNI/SAN/срок/издатель/чужой SNI."
+            note "Локальная проверка TLS через публичный IP $PUBLIC_IP:$VERIFY_PORT (SNI=$DOMAIN) пройдена. Это не независимое внешнее сканирование."
+        done
+    fi
+    if [[ -n "$SUBS_DOMAIN" ]]; then
+        "$BIN_DIR/xrayctl" setsubdomain "$SUBS_DOMAIN" || note "Не удалось настроить домен подписок — повторите: setsubdomain $SUBS_DOMAIN"
+    fi
+else
+    note "===== Службы НЕ запущены ====="
+    note "Конфигурации и сертификат проверены офлайн. Запуск когда будешь готов:"
+    note "  xray-menu -> 'запустить выбранные службы' (или start_selected_services)"
+    note "  Проверка после запуска: xray-menu -> 'диагностика и SNI-проверка'"
+    # ACME HTTP-01 needed nginx during installation; put it back to sleep.
+    if [[ "$ACME_MODE" == "own-nginx" ]]; then
+        NGINX_STOP_SVC=nginx
+        systemctl stop "$NGINX_STOP_SVC" >/dev/null 2>&1 || true
+    fi
 fi
 
 cat > "$HOME/help" <<HELP_EOF
@@ -2902,6 +2964,7 @@ cat > "$HOME/help" <<HELP_EOF
   setcascade unsetcascade routingmode disable_routing renewgeo
   setmask (только REALITY) setdomain fixcert
   subscription setsubdomain hy2sync/hy2restart (только Hysteria2)
+  startservices stopservices servicestatus
   xray-check xray-menu
 Единое хранилище пользователей: $ROOT_DIR/users.json
 Конфигурация Xray: $CONFIG_FILE

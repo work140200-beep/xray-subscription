@@ -1,0 +1,630 @@
+
+=== SLICE 1 — transport selection, domain, ports ===
+  ok   sel 1 -> TCP only
+  ok   sel 2,3 -> XHTTP+HY2
+  ok   sel spaces -> all
+  ok   sel 4 -> all
+  ok   sel empty rejected
+  ok   sel duplicate rejected
+  ok   sel 4,2 duplicate rejected
+  ok   sel unknown rejected
+  ok   sel exit rejected
+  ok   sel error mentions value
+  ok   domain vpn.example.com valid
+  ok   domain sub.example.co.uk valid
+  ok   IPv4 rejected as domain
+  ok   third-party github.com rejected
+  ok   third-party news.ycombinator.com rejected
+  ok   empty domain rejected
+  ok   double dot rejected
+  ok   space rejected
+  ok   tcp+hy2 may share 443
+  ok   tcp+xhttp same port rejected
+  ok   xhttp only may use 443
+  ok   port 0 rejected
+  ok   port 70000 rejected
+  ok   non-numeric port rejected
+  ok   plan: hy2 kept, xhttp zeroed
+  ok   port defaults: xhttp-only 443
+  ok   plan: explicit xhttp port honored
+
+=== SLICE 2 — users.json single source of truth ===
+  ok   users_init creates []
+  ok   empty users list
+  ok   two users
+  ok   uuid lookup
+  ok   duplicate email rejected
+  ok   after remove one user
+  ok   removed uuid absent
+  ok   status stored
+  ok   users.json chmod 600 requested (NTFS mode emulation: 644)
+
+=== SLICE 3 — dynamic config generation (7 combinations) ===
+  ok   cfg TCP: valid json
+  ok   cfg TCP: inbound count
+  ok   cfg TCP: no hy2 inbound in xray
+  ok   cfg TCP: no xhttp inbound
+  ok   cfg TCP: rejectUnknownSni
+  ok   cfg TCP: no allowInsecure
+  ok   cfg TCP: cert path
+  ok   cfg TCP: routing rules >=4
+  ok   cfg XHTTP: valid json
+  ok   cfg XHTTP: inbound count
+  ok   cfg XHTTP: no hy2 inbound in xray
+  ok   cfg XHTTP: no tcp inbound
+  ok   cfg XHTTP: rejectUnknownSni
+  ok   cfg XHTTP: no allowInsecure
+  ok   cfg XHTTP: cert path
+  ok   cfg XHTTP: routing rules >=4
+  ok   cfg HY2: valid json
+  ok   cfg HY2: inbound count
+  ok   cfg HY2: no hy2 inbound in xray
+  ok   cfg HY2: no tcp inbound
+  ok   cfg HY2: no xhttp inbound
+  ok   cfg hy2-only: empty inbounds
+  ok   cfg HY2: rejectUnknownSni
+  ok   cfg HY2: no allowInsecure
+  ok   cfg HY2: routing rules >=4
+  ok   cfg TCP+XHTTP: valid json
+  ok   cfg TCP+XHTTP: inbound count
+  ok   cfg TCP+XHTTP: no hy2 inbound in xray
+  ok   cfg TCP+XHTTP: rejectUnknownSni
+  ok   cfg TCP+XHTTP: no allowInsecure
+  ok   cfg TCP+XHTTP: cert path
+  ok   cfg TCP+XHTTP: routing rules >=4
+  ok   cfg TCP+HY2: valid json
+  ok   cfg TCP+HY2: inbound count
+  ok   cfg TCP+HY2: no hy2 inbound in xray
+  ok   cfg TCP+HY2: no xhttp inbound
+  ok   cfg TCP+HY2: rejectUnknownSni
+  ok   cfg TCP+HY2: no allowInsecure
+  ok   cfg TCP+HY2: cert path
+  ok   cfg TCP+HY2: routing rules >=4
+  ok   cfg XHTTP+HY2: valid json
+  ok   cfg XHTTP+HY2: inbound count
+  ok   cfg XHTTP+HY2: no hy2 inbound in xray
+  ok   cfg XHTTP+HY2: no tcp inbound
+  ok   cfg XHTTP+HY2: rejectUnknownSni
+  ok   cfg XHTTP+HY2: no allowInsecure
+  ok   cfg XHTTP+HY2: cert path
+  ok   cfg XHTTP+HY2: routing rules >=4
+  ok   cfg ALL: valid json
+  ok   cfg ALL: inbound count
+  ok   cfg ALL: no hy2 inbound in xray
+  ok   cfg ALL: rejectUnknownSni
+  ok   cfg ALL: no allowInsecure
+  ok   cfg ALL: cert path
+  ok   cfg ALL: routing rules >=4
+
+=== SLICE 4 — xray run -test -config on generated configs ===
+  ok   xray -test TCP
+  ok   xray -test XHTTP
+  ok   xray -test HY2
+  ok   xray -test TCP+XHTTP
+  ok   xray -test TCP+HY2
+  ok   xray -test XHTTP+HY2
+  ok   xray -test ALL
+
+=== SLICE 5 — client URI generation ===
+  ok   tls uri: security=tls
+  ok   tls uri: own domain
+  ok   tls uri: sni
+  ok   tls uri: no pbk
+  ok   tls uri: no sid
+  ok   tls uri: no insecure
+  ok   xhttp uri: type=xhttp
+  ok   xhttp uri: path encoded
+  ok   xhttp uri: host
+  ok   reality uri: security=reality
+  ok   reality uri: pbk
+  ok   reality uri: fp
+  ok   reality uri: sid
+  ok   hy2 uri: prefix
+  ok   hy2 uri: sni
+  ok   hy2 uri: no insecure
+  ok   hy2 uri: no external masq
+  ok   hy2 obfs salamander
+  ok   hy2 obfs password encoded
+
+=== SLICE 6 — setcascade TLS/REALITY parsing + routing preservation ===
+  ok   cascade TLS tcp parsed
+  ok   cascade security
+  ok   cascade type
+  ok   cascade sni
+  ok   cascade address
+  ok   cascade TLS xhttp parsed
+  ok   cascade xhttp path
+  ok   cascade REALITY xhttp parsed
+  ok   cascade reality pbk
+  ok   cascade reality sid
+  ok   cascade TLS without sni rejected
+  ok   cascade REALITY without pbk rejected
+  ok   cascade unknown type rejected
+  ok   cascade keeps 5 rules
+  ok   cascade keeps geoip:ru
+  ok   cascade keeps category-ru
+  ok   cascade default rule last
+  ok   cascade outbound security tls
+  ok   cascade outbound no reality
+  ok   cascade tls serverName
+  ok   unset removes cascade outbound
+  ok   unset restores default to direct
+  ok   unset keeps RU rules
+
+=== SLICE 7 — ACME/cert rules and renewal ===
+  ok   certbot uses --email
+  ok   certbot uses webroot
+  ok   no unsafe registration
+  ok   empty email rejected
+  ok   hook checks renewal
+  ok   hook checks dry-run
+  ok   hook sets key 640
+  ok   hook does not use external SNI
+  ok   system timer reused
+  ok   no competing timer
+  ok   fallback single timer
+  ok   self-signed fallback forbidden
+
+=== SLICE 8 — Hysteria2 local masquerade config ===
+  ok   hy2 listen udp
+  ok   hy2 tls cert
+  ok   hy2 auth userpass
+  ok   hy2 local masquerade
+  ok   hy2 no external masquerade url
+  ok   hy2 no proxy masquerade
+  ok   hy2 no insecure
+  ok   hy2 obfs salamander
+
+=== SLICE 9 — menu shows only available functions ===
+  ok   xhttp-only: no hy2restart
+  ok   TLS: no setmask REALITY
+  ok   xhttp-only: has subscription
+  ok   tcp+hy2 reality: setmask
+  ok   tcp+hy2 reality: hy2restart
+  ok   hy2-only: no setcascade
+  ok   hy2-only: has hy2restart
+
+=== SLICE 10 — installer preflight ordering & safety ===
+  ok   order root
+  ok   order answers
+  ok   order dns
+  ok   order ports
+  ok   order acme
+  ok   order summary
+  ok   order backup
+  ok   order confirm
+  ok   order install
+  ok   order verify
+  ok   order start
+  ok   order diagnose
+  ok   destructive guard: confirm
+  ok   destructive guard: backup
+  ok   destructive guard: no nginx wipe
+  ok   destructive guard: no sshd
+  ok   atomic write uses temp
+  ok   atomic write uses mv
+  ok   atomic write validates
+
+=== SLICE 11 — settings, transport sync, subscription body ===
+  ok   settings_get sel_tcp
+  ok   settings_get security
+  ok   settings_get missing
+  ok   settings overwrite
+  ok   sync: xray has 2 users in tcp inbound
+  ok   sync: no xhttp inbound
+  ok   sync: hy2 has alice
+  ok   sync: hy2 has bob
+  ok   links tcp+hy2: exactly 2 links
+  ok   links: vless present
+  ok   links: hy2 present
+  ok   links: no xhttp
+  ok   subscription body: 4 links (2 users x 2 transports)
+  ok   subscription body: no empty lines
+
+=== SLICE 12 — installer embeds the same core library ===
+  ok   embed file exists
+  ok   embedded core == xray-core.sh
+  ok   no unsafe registration
+  ok   hy2 output has no insecure/external masquerade
+
+=== SLICE 13 — REALITY config, compatibility honesty, SNI probe ===
+  ok   reality: target is local
+  ok   reality: serverNames own domain
+  ok   reality: no external target
+  ok   reality: no tlsSettings
+  ok   reality: xray -test
+  ok   reality uri: pbk
+  ok   reality uri: sid
+  ok   reality uri: no tls
+  ok   reality+xhttp status documented
+
+=== SLICE 14 — deploy hook with certbot stubs ===
+  ok   deploy hook: exit 0
+  ok   hook restarts xray
+  ok   hook restarts hy2
+  ok   hook chmod key 640
+  ok   hook dry-run documented
+
+=== SLICE 15 — README covers the required topics ===
+  ok   README mentions Выбор транспортов
+  ok   README mentions Транспорт и защита
+  ok   README mentions Требования к домену
+  ok   README mentions AAAA
+  ok   README mentions 80
+  ok   README mentions 8443
+  ok   README mentions UDP
+  ok   README mentions подпис
+  ok   README mentions продлен
+  ok   README mentions setcascade
+  ok   README mentions backup
+  ok   README mentions Резервное копирование
+  ok   README mentions Диагностика
+  ok   README mentions памяти
+  ok   README mentions users.json
+  ok   README mentions insecure=1
+  ok   README documents real certificates
+
+=== SLICE 16 — Xray user and TLS file permissions ===
+  ok   access: config group+640
+  ok   access: tls dir traverse
+  ok   access: public cert 644
+  ok   access: private key 640
+  ok   access: key not world-readable
+  ok   verify runuser config
+  ok   verify runuser cert
+  ok   verify runuser key
+  ok   installer applies xray access
+  ok   installer creates xray group
+  ok   installer runs runuser checks
+  ok   installer no root-only TLS key
+
+=== SLICE 17 — Certbot deploy-hook: lineage, SAN, roles, permissions ===
+  ok   hook uses RENEWED_LINEAGE
+  ok   hook does not treat RENEWED_DOMAINS as path
+  ok   hook separates VPN dest
+  ok   hook separates subs dest
+  ok   hook private key 640
+  ok   hook public cert 644
+  ok   hook no root:root 600 install
+  ok   hook VPN SAN exit 0
+  ok   VPN cert copied
+  ok   VPN renewal restarts xray
+  ok   VPN renewal restarts hy2
+  ok   VPN renewal does not touch subs cert
+  ok   hook subs exit 0
+  ok   subs cert copied to subs dest
+  ok   VPN cert unchanged after subs renewal
+  ok   subs renewal does not restart xray
+  ok   subs renewal reloads nginx
+  ok   hook other exit 0
+  ok   other renewal: no restarts
+
+=== SLICE 18 — existing-webroot real HTTP-01 verification ===
+  ok   webroot challenge verified
+  ok   curl used domain URL
+  ok   challenge file removed
+  ok   webroot verification failure rejects
+  ok   webroot plan asks dir
+  ok   webroot plan challenge
+  ok   webroot plan no server stop
+  ok   installer asks existing webroot
+  ok   installer verifies webroot
+  ok   installer never stops nginx for existing webroot
+
+=== SLICE 19 — Hysteria-only never installs/starts Xray ===
+  ok   uuid generated without xray
+  ok   uuid generated without any xray binary
+  ok   hy2-only: no xray config written
+  ok   hy2-only: hy2 config written
+  ok   xray install guarded by VLESS selection
+  ok   installer uses new_uuid
+  ok   unselected services disabled
+
+=== SLICE 20 — disable_routing cascade off + full subscription ops ===
+  ok   cascade keeps inbound
+  ok   cascade keeps policy
+  ok   cascade keeps log
+  ok   routingmode default is cascade
+  ok   disable_routing default direct
+  ok   disable_routing removes cascade rule
+  ok   disable_routing removes smart rule
+  ok   disable_routing removes cascade outbound
+  ok   disable keeps inbound
+  ok   disable keeps policy
+  ok   disable keeps log
+  ok   block rule preserved
+  ok   geoip:ru preserved
+  ok   exceptions before default
+  ok   sub add client -> 2
+  ok   sub remove client -> 1
+  ok   sub remaining uuid
+  ok   hy2-only disables xray
+  ok   hy2-only keeps hy2
+  ok   tcp-only disables hy2
+  ok   tcp-only keeps xray
+  ok   stale command pruned
+  ok   selected command kept
+  ok   migration preserves users
+  ok   migration preserves UUID
+  ok   migration offers clean
+  ok   migration offers rollback
+  ok   installer subscription interactive
+  ok   installer rollback on error
+  ok   installer prune after backup
+
+=== SLICE 21 — REALITY+XHTTP official support, kernel precheck, cascade params ===
+  ok   reality+xhttp docs supported
+  ok   reality+xhttp verified by xray test
+  ok   no false 'not documented' claim
+  ok   installer has no false claim
+  ok   installer prechecks kernel
+  ok   reality precheck rc
+  ok   precheck tests TCP and XHTTP configs
+  ok   reality full params parsed
+  ok   cascade pbk
+  ok   cascade sid
+  ok   cascade sni
+  ok   cascade fp
+  ok   reality missing sid rejected
+  ok   reality missing fp rejected
+
+=== SLICE 22 — tests are portable (no user-specific hardcode) ===
+  ok   no user-specific absolute paths in tests
+  ok   run-tests.sh uses TMPDIR
+  ok   run-tests.sh uses mktemp -d
+  ok   integration-test.sh uses TMPDIR
+  ok   integration-test.sh uses mktemp -d
+
+=== SLICE 23 — P0-1: ACME vhost without default_server, default site kept ===
+  ok   acme vhost has no default_server
+  ok   acme vhost server_name own domain
+  ok   acme vhost serves HTTP-01
+  ok   acme vhost listens on 80
+  ok   default site preserved
+  ok   only distro default owns default_server
+  ok   installer generates acme vhost
+  ok   installer has no hardcoded default_server vhost
+  ok   nginx -t checked before reload
+
+=== SLICE 24 — P0-2: acme_webroot persisted, loaded, verified per command ===
+  ok   load_settings_from_file reads acme_webroot
+  ok   verify existing webroot dir
+  ok   verify rejects missing webroot dir
+  ok   installer persists acme_webroot
+  ok   core loads acme_webroot
+  ok   setdomain/setsubdomain/fixcert verify webroot
+
+=== SLICE 25 — P0-3: deploy-hook restarts only selected services ===
+  ok   hook reads sel_tcp from settings
+  ok   hook reads sel_hy2 from settings
+  ok   hook guards xray restart with selections
+  ok   hook xhttp-only exits 0
+  ok   hook xhttp-only restarts xray
+  ok   hook xhttp-only skips hy2
+  ok   hook xhttp-only copies cert
+  ok   hook tcp-only exits 0
+  ok   hook tcp-only restarts xray
+  ok   hook tcp-only skips hy2
+  ok   hook tcp-only copies cert
+  ok   hook hy2-only exits 0
+  ok   hook hy2-only skips xray
+  ok   hook hy2-only restarts hy2
+  ok   hook hy2-only copies cert
+  ok   hook xhttp-hy2 exits 0
+  ok   hook xhttp-hy2 restarts xray
+  ok   hook xhttp-hy2 restarts hy2
+  ok   hook xhttp-hy2 copies cert
+  ok   hook all exits 0
+  ok   hook all restarts xray
+  ok   hook all restarts hy2
+  ok   hook all copies cert
+
+=== SLICE 26 — P1-1: certbot renew checks deploy-hook or safe fallback ===
+  ok   renew check uses --run-deploy-hooks when supported
+  ok   renew check keeps --dry-run
+  ok   no unsupported flag on old certbot
+  ok   old certbot still dry-runs
+  ok   safe hook test succeeds on temp lineage
+  ok   installer selects renew command
+  ok   installer has safe hook fallback
+  ok   renew failure aborts installation
+  ok   renew failure is not just a warning
+
+=== SLICE 27 — P1-2: MIGRATE keeps UUID/users/subs, CLEAN starts fresh ===
+  ok   legacy users count
+  ok   legacy main uuid preserved
+  ok   uuid consistency check passes
+  ok   uuid mismatch rejected
+  ok   clean plan: new UUIDs
+  ok   clean plan: new users.json with main
+  ok   clean plan: no old .keys
+  ok   clean plan: backup mandatory
+  ok   migration plan: legacy config.json
+  ok   migration plan: compatible settings
+  ok   installer explains clean mode
+  ok   installer explains migrate mode
+  ok   clean removes old keys
+  ok   clean removes old users.json
+  ok   clean removes old subscriptions
+  ok   installer migrates legacy config
+  ok   installer checks UUID match
+
+=== SLICE 28 — P1-3: backup covers all components; rollback restores them ===
+  ok   manifest covers xray dir
+  ok   manifest covers hysteria dir
+  ok   manifest covers webroot
+  ok   manifest covers nginx vhosts
+  ok   manifest covers systemd units
+  ok   manifest covers installer commands
+  ok   rollback reloads systemd
+  ok   rollback restores service state
+  ok   rollback starts previous services
+  ok   rollback reports incomplete restore
+  ok   die never claims false success
+  ok   backup_existing succeeds
+  ok   backup path recorded
+  ok   backup saved enable state
+  ok   rollback after artificial failure succeeds
+  ok   old xray config restored
+  ok   old hy2 config restored
+  ok   old webroot restored
+  ok   old command restored
+  ok   old unit restored
+  ok   old vhost restored
+  LIMITATION: filesystem has no real symlinks; nginx symlink restore NOT exercised
+  ok   foreign file not deleted
+  ok   rollback ran daemon-reload
+  ok   rollback restored enable state
+  ok   rollback disabled unselected service
+  ok   rollback started old services
+  ok   missing backup fails rollback
+
+=== SLICE 29 — P1-4: one lineage serves VPN + subscriptions ===
+  ok   shared hook exits 0
+  ok   shared cert in VPN TLS dir
+  ok   shared cert in subs TLS dir
+  ok   shared renewal restarts xray
+  ok   shared renewal restarts hy2
+  ok   shared renewal reloads nginx
+
+=== SLICE 30 — P2-1: public IPv6 of this VPS must match AAAA ===
+  ok   matching AAAA accepted
+  ok   mismatched AAAA rejected
+  ok   mismatch shows detected IPv6
+  ok   mismatch suggests fixing DNS
+  ok   mismatch suggests removing AAAA
+  ok   missing public IPv6 rejected
+  ok   no IPv6 explains problem
+  ok   installer calls IPv6 ownership check
+  ok   no generic outbound-only IPv6 check
+  ok   public IPv6 taken from local route
+
+=== SLICE 31 — P2-2: REALITY precheck never tests unselected transports ===
+  ok   TCP-only precheck passes despite XHTTP failure
+  ok   TCP-only tests one config
+  ok   XHTTP-only precheck reports its own failure
+  ok   XHTTP-only tests one config
+  ok   no selected VLESS transport needs no precheck
+  ok   no transport tests zero configs
+  ok   both transports still detect XHTTP failure
+  ok   both test two configs
+  ok   installer passes selections to precheck
+
+=== SLICE 32 — P2-3: external TLS check really connects (SNI/SAN/issuer) ===
+  ok   valid external TLS check passes
+  ok   check reports real connection
+  ok   wrong SAN rejected
+  ok   wrong SAN explained
+  ok   foreign SNI leaking cert rejected
+  ok   installer performs external TLS check
+  ok   TLS failure fails installation
+  ok   no fake 'command printed only' claim
+
+=== SLICE 33 — P0-1: verify each selected TLS inbound, never port 0 ===
+  ok   xhttp-only port list succeeds
+  ok   xhttp-only verifies xhttp port
+  ok   xhttp-only never returns port 0
+  ok   tcp-only port list succeeds
+  ok   tcp-only verifies tcp port
+  ok   both transports list succeeds
+  ok   both transports verify both ports
+  ok   shared port deduplicated
+  ok   shared port appears once
+  ok   no TLS transport yields empty list
+  ok   no TLS transport has no ports
+  ok   explicitly selected port 0 is rejected
+  ok   port 0 error explains
+  ok   installer dropped TCP-or-XHTTP fallback
+  ok   installer builds the port list
+
+=== SLICE 34 — P0-2: CLEAN never mutates files before final confirmation ===
+  ok   CLEAN deletion follows confirmation
+  ok   backup precedes confirmation
+  ok   refusal says nothing changed
+  ok   declining install leaves files untouched
+  ok   confirmed install applies CLEAN
+  ok   installer routes deletion through helper
+
+=== SLICE 35 — P1-1: legacy TCP+XHTTP duplicate clients are deduplicated ===
+  ok   duplicate clients deduplicated to two
+  ok   main present once
+  ok   bob present once
+  ok   email with different UUIDs fails migration
+  ok   UUID with different emails fails migration
+
+=== SLICE 36 — P1-6: certbot arguments are quoted, webroot may contain spaces ===
+  ok   certbot run succeeds with spaced webroot
+  ok   webroot is a single quoted argument
+  ok   webroot not split into fragments
+  ok   installer no longer executes certonly string
+  ok   installer uses quoted runner
+
+=== SLICE 37 — P2-1: one correct DNS record next to a foreign one is rejected ===
+  ok   single matching A accepted
+  ok   mixed A records rejected
+  ok   foreign A address named
+  ok   A error names domain
+  ok   single matching AAAA accepted
+  ok   mixed AAAA records rejected
+  ok   foreign AAAA address named
+  ok   installer calls strict A records check
+
+=== SLICE 38 — P2-2: checkend/checkhost/chain/SAN, honest local-vs-external ===
+  ok   strict TLS check passes for valid cert
+  ok   uses checkend 0
+  ok   uses checkhost with expected domain
+  ok   uses x509 text for SAN
+  ok   wrong SAN rejected
+  ok   SAN mismatch reported
+  ok   report labels local probe honestly
+  ok   no false external scan claim
+
+=== SLICE 39 — P1-4: existing-webroot does not install/start/modify nginx ===
+  ok   installer computes nginx requirement
+  ok   base deps exclude nginx
+  ok   nginx installed only when required
+  ok   no unconditional nginx in deps
+  ok   ACME branch gated by own-nginx
+  ok   final nginx start skips existing-webroot
+  ok   subs vhost gated by subs domain
+
+=== SLICE 40 — P1-3: setdomain/setsubdomain refresh ACME vhost before certbot ===
+  ok   refresh acme vhost succeeds
+  ok   vhost serves new domain
+  ok   vhost serves subs domain
+  ok   foreign default site preserved
+  ok   foreign other site preserved
+  ok   report names only our site
+  ok   setdomain refreshes ACME vhost
+  ok   setdomain checks strict A records
+  ok   ACME vhost refreshed before certbot
+  ok   setsubdomain refreshes ACME vhost
+  ok   existing-webroot challenge verified
+
+=== SLICE 41 — P1-2: previous install owns its ports; foreign process blocks ===
+  ok   old xray detected as owner
+  ok   old xray is installer-owned
+  ok   old hysteria detected
+  ok   old hysteria is installer-owned
+  ok   foreign owner detected
+  ok   foreign process not installer-owned
+  ok   installer identifies port owners
+  ok   installer distinguishes own services
+  ok   installer rechecks ports after stopping own services
+  ok   backup before stopping services
+
+=== SLICE 42 — P1-5: rollback restores original state incl. absent files ===
+  ok   absent manifest lists xrayctl
+  ok   absent manifest lists xray unit
+  ok   absent manifest lists ACME vhost
+  ok   existing config not in absent manifest
+  ok   backup writes absence manifest
+  ok   rollback reads absence manifest
+  ok   rollback removes new files
+  ok   rollback restores foreign files untouched
+  ok   rollback restores sysctl
+  ok   rollback restores deploy hooks
+  ok   rollback restores nginx symlinks
+
+========================================
+PASS=542 FAIL=0

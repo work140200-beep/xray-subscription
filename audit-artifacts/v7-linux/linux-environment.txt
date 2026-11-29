@@ -1,0 +1,12 @@
+OS: Ubuntu 24.04.5 LTS
+KERNEL: 6.8.0-151-generic
+GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)
+Python 3.12.3
+jq-1.7
+OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)
+ShellCheck - shell script analysis tool
+version: 0.10.0
+license: GNU General Public License, version 3
+git version 2.43.0
+Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64)
+A unified platform for anti-censorship.

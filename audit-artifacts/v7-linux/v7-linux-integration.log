@@ -1,0 +1,278 @@
+  ok   extract xrayctl
+
+=== xray-check transport combinations ===
+  ok   xray-check tcp-only no local-outside-function error
+  ok   xray-check tcp-only no unbound variable error
+  ok   xray-check tcp-only reports domain
+  ok   xray-check xhttp-only no local-outside-function error
+  ok   xray-check xhttp-only no unbound variable error
+  ok   xray-check xhttp-only reports domain
+  ok   xray-check hy2-only no local-outside-function error
+  ok   xray-check hy2-only no unbound variable error
+  ok   xray-check hy2-only reports domain
+
+=== TCP (tcp=1 xhttp=0 hy2=0 tls) ===
+  ok   TCP userlist
+  ok   TCP mainuser link count
+  ok   TCP no xhttp link
+  ok   TCP no hy2 link
+  ok   TCP no insecure
+  ok   TCP no foreign SNI
+  ok   TCP users after newuser
+  ok   TCP newuser bob link
+  ok   TCP xray inbound count
+  ok   TCP no hy2 config file
+  ok   TCP subscription create
+  ok   TCP subscription link count
+  ok   TCP users after rmuser
+  ok   TCP hy2restart hidden
+  ok   TCP setcascade tls
+  ok   TCP cascade no reality settings
+  ok   TCP unset cascade
+  ok   TCP routingmode enabled
+  ok   TCP routingmode default cascade
+  ok   TCP disable_routing done
+  ok   TCP disable_routing default direct
+  ok   TCP disable_routing no cascade rule
+  ok   TCP disable_routing no cascade outbound
+  ok   TCP disable keeps inbounds
+  ok   TCP disable keeps log
+  ok   TCP disable keeps policy
+  ok   TCP disable_routing keeps block rule
+
+=== XHTTP (tcp=0 xhttp=1 hy2=0 tls) ===
+  ok   XHTTP userlist
+  ok   XHTTP mainuser link count
+  ok   XHTTP no hy2 link
+  ok   XHTTP no insecure
+  ok   XHTTP no foreign SNI
+  ok   XHTTP users after newuser
+  ok   XHTTP newuser bob link
+  ok   XHTTP xray inbound count
+  ok   XHTTP no hy2 config file
+  ok   XHTTP subscription create
+  ok   XHTTP subscription link count
+  ok   XHTTP users after rmuser
+  ok   XHTTP hy2restart hidden
+  ok   XHTTP setcascade tls
+  ok   XHTTP cascade no reality settings
+  ok   XHTTP unset cascade
+  ok   XHTTP routingmode enabled
+  ok   XHTTP routingmode default cascade
+  ok   XHTTP disable_routing done
+  ok   XHTTP disable_routing default direct
+  ok   XHTTP disable_routing no cascade rule
+  ok   XHTTP disable_routing no cascade outbound
+  ok   XHTTP disable keeps inbounds
+  ok   XHTTP disable keeps log
+  ok   XHTTP disable keeps policy
+  ok   XHTTP disable_routing keeps block rule
+
+=== HY2 (tcp=0 xhttp=0 hy2=1 tls) ===
+  ok   HY2 userlist
+  ok   HY2 mainuser link count
+  ok   HY2 no xhttp link
+  ok   HY2 no insecure
+  ok   HY2 no foreign SNI
+  ok   HY2 users after newuser
+  ok   HY2 newuser bob link
+  ok   HY2 hy2-only: no xray config
+  ok   HY2 subscription create
+  ok   HY2 subscription link count
+  ok   HY2 users after rmuser
+  ok   HY2 hy2restart
+
+=== TCP+XHTTP (tcp=1 xhttp=1 hy2=0 tls) ===
+  ok   TCP+XHTTP userlist
+  ok   TCP+XHTTP mainuser link count
+  ok   TCP+XHTTP no hy2 link
+  ok   TCP+XHTTP no insecure
+  ok   TCP+XHTTP no foreign SNI
+  ok   TCP+XHTTP users after newuser
+  ok   TCP+XHTTP newuser bob link
+  ok   TCP+XHTTP xray inbound count
+  ok   TCP+XHTTP no hy2 config file
+  ok   TCP+XHTTP subscription create
+  ok   TCP+XHTTP subscription link count
+  ok   TCP+XHTTP users after rmuser
+  ok   TCP+XHTTP hy2restart hidden
+  ok   TCP+XHTTP setcascade tls
+  ok   TCP+XHTTP cascade no reality settings
+  ok   TCP+XHTTP unset cascade
+  ok   TCP+XHTTP routingmode enabled
+  ok   TCP+XHTTP routingmode default cascade
+  ok   TCP+XHTTP disable_routing done
+  ok   TCP+XHTTP disable_routing default direct
+  ok   TCP+XHTTP disable_routing no cascade rule
+  ok   TCP+XHTTP disable_routing no cascade outbound
+  ok   TCP+XHTTP disable keeps inbounds
+  ok   TCP+XHTTP disable keeps log
+  ok   TCP+XHTTP disable keeps policy
+  ok   TCP+XHTTP disable_routing keeps block rule
+
+=== TCP+HY2 (tcp=1 xhttp=0 hy2=1 tls) ===
+  ok   TCP+HY2 userlist
+  ok   TCP+HY2 mainuser link count
+  ok   TCP+HY2 no xhttp link
+  ok   TCP+HY2 no insecure
+  ok   TCP+HY2 no foreign SNI
+  ok   TCP+HY2 users after newuser
+  ok   TCP+HY2 newuser bob link
+  ok   TCP+HY2 xray inbound count
+  ok   TCP+HY2 subscription create
+  ok   TCP+HY2 subscription link count
+  ok   TCP+HY2 users after rmuser
+  ok   TCP+HY2 hy2restart
+  ok   TCP+HY2 setcascade tls
+  ok   TCP+HY2 cascade no reality settings
+  ok   TCP+HY2 unset cascade
+  ok   TCP+HY2 routingmode enabled
+  ok   TCP+HY2 routingmode default cascade
+  ok   TCP+HY2 disable_routing done
+  ok   TCP+HY2 disable_routing default direct
+  ok   TCP+HY2 disable_routing no cascade rule
+  ok   TCP+HY2 disable_routing no cascade outbound
+  ok   TCP+HY2 disable keeps inbounds
+  ok   TCP+HY2 disable keeps log
+  ok   TCP+HY2 disable keeps policy
+  ok   TCP+HY2 disable_routing keeps block rule
+
+=== XHTTP+HY2 (tcp=0 xhttp=1 hy2=1 tls) ===
+  ok   XHTTP+HY2 userlist
+  ok   XHTTP+HY2 mainuser link count
+  ok   XHTTP+HY2 no insecure
+  ok   XHTTP+HY2 no foreign SNI
+  ok   XHTTP+HY2 users after newuser
+  ok   XHTTP+HY2 newuser bob link
+  ok   XHTTP+HY2 xray inbound count
+  ok   XHTTP+HY2 subscription create
+  ok   XHTTP+HY2 subscription link count
+  ok   XHTTP+HY2 users after rmuser
+  ok   XHTTP+HY2 hy2restart
+  ok   XHTTP+HY2 setcascade tls
+  ok   XHTTP+HY2 cascade no reality settings
+  ok   XHTTP+HY2 unset cascade
+  ok   XHTTP+HY2 routingmode enabled
+  ok   XHTTP+HY2 routingmode default cascade
+  ok   XHTTP+HY2 disable_routing done
+  ok   XHTTP+HY2 disable_routing default direct
+  ok   XHTTP+HY2 disable_routing no cascade rule
+  ok   XHTTP+HY2 disable_routing no cascade outbound
+  ok   XHTTP+HY2 disable keeps inbounds
+  ok   XHTTP+HY2 disable keeps log
+  ok   XHTTP+HY2 disable keeps policy
+  ok   XHTTP+HY2 disable_routing keeps block rule
+
+=== ALL (tcp=1 xhttp=1 hy2=1 tls) ===
+  ok   ALL userlist
+  ok   ALL mainuser link count
+  ok   ALL no insecure
+  ok   ALL no foreign SNI
+  ok   ALL users after newuser
+  ok   ALL newuser bob link
+  ok   ALL xray inbound count
+  ok   ALL subscription create
+  ok   ALL subscription link count
+  ok   ALL users after rmuser
+  ok   ALL hy2restart
+  ok   ALL setcascade tls
+  ok   ALL cascade no reality settings
+  ok   ALL unset cascade
+  ok   ALL routingmode enabled
+  ok   ALL routingmode default cascade
+  ok   ALL disable_routing done
+  ok   ALL disable_routing default direct
+  ok   ALL disable_routing no cascade rule
+  ok   ALL disable_routing no cascade outbound
+  ok   ALL disable keeps inbounds
+  ok   ALL disable keeps log
+  ok   ALL disable keeps policy
+  ok   ALL disable_routing keeps block rule
+
+=== subscription operations ===
+  ok   sub create url
+  ok   sub create file
+  ok   sub add-client
+  ok   sub add-client count
+  ok   sub view link count
+  ok   sub list token
+  ok   sub remove-client
+  ok   sub remove-client count
+  ok   sub delete file
+  ok   sub interactive menu
+  ok   sub interactive create
+
+=== reality precheck ===
+  ok   reality precheck rc
+  ok   reality precheck tested 2 configs
+
+=== nginx default site (Ubuntu/Debian) ===
+  ok   acme vhost generated
+  ok   distro default site preserved
+  ok   exactly one default_server remains
+  ok   acme vhost uses own server_name
+  ok   acme vhost not default_server
+  ok   HTTP-01 location present
+
+=== xrayctl acme_webroot (own-nginx / existing-webroot) ===
+  ok   setdomain uses stored webroot (own-nginx)
+  ok   setsubdomain uses stored webroot (own-nginx)
+  ok   fixcert uses stored webroot (own-nginx)
+  ok   setdomain uses stored webroot (existing-webroot)
+  ok   setsubdomain uses stored webroot (existing-webroot)
+  ok   fixcert uses stored webroot (existing-webroot)
+  ok   fixcert rejects missing webroot dir
+  ok   missing webroot explained
+  ok   no certbot call with missing webroot
+
+=== Hysteria-only deploy-hook renewal ===
+  ok   hy2-only renewal succeeds without Xray
+  ok   hy2-only renewal restarts hysteria
+  ok   hy2-only renewal never restarts xray
+
+=== existing-webroot: nginx / apache challenge serving ===
+  ok   HTTP-01 verified with nginx
+  ok   challenge cleaned with nginx
+  ok   HTTP-01 verified with apache
+  ok   challenge cleaned with apache
+
+=== setsubdomain existing-webroot: real URL proof ===
+  ok   A: strings-only config rejected
+  ok   A: explains publication requirement
+  ok   A: certbot not called
+  ok   A: no nginx reload
+  ok   A: no subscription domain saved
+  ok   A: foreign config unchanged
+  ok   B: broken /sub/ route rejected
+  ok   B: certbot not called
+  ok   B: no nginx reload
+  ok   B: no subscription domain saved
+  ok   B: uses --resolve
+  ok   D: TLS/domain mismatch rejected
+  ok   D: certbot not called
+  ok   D: no nginx reload
+  ok   D: no subscription domain saved
+  ok   D: probe never used -k
+  ok   C: setsubdomain succeeds
+  ok   C: certbot called for subscription domain
+  ok   C: subscription domain saved
+  ok   C: foreign config unchanged
+  ok   C: no nginx reload in existing-webroot
+  ok   C: no extra vhost created
+  ok   C: probe file cleaned up
+  ok   C: real deploy-hook recognised new subs role
+  ok   C: one reload in installer mode
+  ok   D-fail: setsubdomain fails
+  ok   D-fail: previous domain preserved
+  ok   D-fail: pending marker removed
+  ok   D-fail: no deploy-hook side effects
+  ok   D-fail: foreign config unchanged
+  ok   G: external mode succeeds
+  ok   G: certbot NOT called
+  ok   G: no hook side effects
+  ok   G: no service reload
+  ok   G: subscription domain saved
+
+========================================
+INTEGRATION PASS=244 FAIL=0
+exit=0

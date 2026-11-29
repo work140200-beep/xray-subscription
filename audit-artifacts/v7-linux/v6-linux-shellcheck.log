@@ -1,0 +1,58 @@
+
+In xray-manager-subscription.sh line 2645:
+    grep -q '^masquerade:' "$HY2_CONFIG_FILE" && grep -q 'type: string' "$HY2_CONFIG_FILE" \
+                                              ^-- SC2015 (info): Note that A && B || C is not if-then-else. C may run when A is true.
+
+
+In xray-core.sh line 143:
+    if [[ -n "$("$JQ_BIN" -r --arg e "$email" '.clients[]|select(.email==$e)|.email' "$USERS_FILE")" ]]; then
+                                              ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 147:
+        '.clients += [{email:$e,uuid:$u,status:"active"}]' || return 1
+        ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 155:
+    users_apply --arg e "$email" '.clients |= map(select(.email != $e))' || return 1
+                                 ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 162:
+    "$JQ_BIN" -r --arg e "$email" '.clients[]? | select(.email==$e) | .uuid' "$USERS_FILE" 2>/dev/null
+                                  ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 169:
+        '.clients |= map(if .email==$e then .status=$s else . end)' || return 1
+        ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 1149:
+        '.clients += [{name:$n,uuid:$u}]' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+        ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 1159:
+    "$JQ_BIN" --arg u "$uuid" '.clients |= map(select(.uuid != $u))' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+                              ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 1241:
+    local filter='
+                 ^-- SC2016 (info): Expressions don't expand in single quotes, use double quotes for that.
+
+
+In xray-core.sh line 1460:
+        gen_xray_config $spec >/dev/null 2>&1 || { rc=1; continue; }
+                        ^---^ SC2086 (info): Double quote to prevent globbing and word splitting.
+
+Did you mean: 
+        gen_xray_config "$spec" >/dev/null 2>&1 || { rc=1; continue; }
+
+For more information:
+  https://www.shellcheck.net/wiki/SC2015 -- Note that A && B || C is not if-t...
+  https://www.shellcheck.net/wiki/SC2016 -- Expressions don't expand in singl...
+  https://www.shellcheck.net/wiki/SC2086 -- Double quote to prevent globbing ...
+exit=1

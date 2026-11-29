@@ -1181,6 +1181,12 @@ EOF
     assert_contains "installer has explicit no-start branch" 'Службы НЕ запущены' "$inst"
     local menu; menu=$(cat "$ROOT/xray-menu-new.sh")
     assert_contains "menu has colored header" '\033' "$menu"
+    assert_contains "menu has section helper" 'section()' "$menu"
+    assert_contains "menu has services section" 'УСТАНОВКА И СЛУЖБЫ' "$menu"
+    assert_contains "menu has users section" 'ПОЛЬЗОВАТЕЛИ И КЛЮЧИ' "$menu"
+    assert_contains "menu has cascade section" 'КАСКАД, МАСКИРОВКА' "$menu"
+    assert_contains "menu has subscriptions section" 'ПОДПИСКИ' "$menu"
+    assert_contains "menu has diagnostics section" 'ДИАГНОСТИКА И СЕРТИФИКАТЫ' "$menu"
     assert_contains "menu can start services" 'startservices' "$menu"
     assert_contains "menu can stop services" 'stopservices' "$menu"
     assert_contains "menu can show status" 'servicestatus' "$menu"

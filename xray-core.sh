@@ -644,6 +644,21 @@ verify_served_cert_after_issue() {
     return 0
 }
 
+# P1-8: systemctl restart returns before the new Xray process binds its port.
+# An immediate s_client probe can hit a closed port and fail the whole install.
+# Retry briefly so a healthy service is not mistaken for a broken one.
+wait_for_tls_endpoint() {
+    local ip="$1" port="$2" sni="$3" attempts="${4:-10}" n=0
+    for ((n=0; n<attempts; n++)); do
+        if printf '\n' | openssl s_client -connect "$ip:$port" -servername "$sni" \
+            >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 # existing-webroot: never create or reload a web server. Require that an
 # already-configured nginx/Apache vhost serves both the subscription domain
 # and the subscription webroot. We only READ configs; foreign sites are never
@@ -932,10 +947,70 @@ HOOK_EOF
 # selection disabled, so no production service is touched.
 certbot_renew_check_cmd() {
     local cmd="certbot renew --dry-run"
+    # P1-7: a local nginx owns port 80 after installation. A legacy lineage
+    # with authenticator=standalone would fail the mandatory dry-run check;
+    # force the ACME webroot explicitly so it cannot conflict with nginx.
+    if [[ -n "${ACME_WEBROOT:-}" ]]; then
+        local q; printf -v q '%q' "$ACME_WEBROOT"
+        cmd="$cmd --webroot -w $q"
+    fi
     if certbot renew --help 2>/dev/null | grep -q -- '--run-deploy-hooks'; then
         cmd="$cmd --run-deploy-hooks"
     fi
     printf '%s' "$cmd"
+}
+
+# P1-7: persist webroot authentication in the Certbot lineage so the system
+# certbot.timer never tries to bind port 80 while our nginx is running.
+# LE_RENEWAL_DIR is a test seam; production uses /etc/letsencrypt/renewal.
+certbot_renewal_use_webroot() {
+    local domain="$1" webroot="$2"
+    local dir="${LE_RENEWAL_DIR:-/etc/letsencrypt/renewal}"
+    local conf="$dir/$domain.conf" tmp
+    if [[ ! -f "$conf" ]]; then
+        printf 'renewal config %s not found — webroot normalization skipped\n' "$conf" >&2
+        return 0
+    fi
+    if ! grep -q '^authenticator = ' "$conf"; then
+        sed -i "/^\[renewalparams\]/a authenticator = webroot" "$conf" || return 1
+    fi
+    tmp=$(mktemp) || return 1
+    awk -v d="$domain" -v w="$webroot" '
+    {
+        line = $0
+        if (line ~ /^\[\[webroot_map\]\]/) {
+            if (!path) print "webroot_path = " w ","
+            print line; inmap = 1; next
+        }
+        if (line ~ /^\[/ && !inmap) { inmap = 0 }
+        if (inmap && line ~ /^\[/ && !mapped) {
+            print d " = " w; mapped = 1; inmap = 0; print line; next
+        }
+        if (!inmap && line ~ /^authenticator = /) {
+            print "authenticator = webroot"; auth = 1; next
+        }
+        if (!inmap && line ~ /^webroot_path = /) {
+            print "webroot_path = " w ","; path = 1; next
+        }
+        if (inmap && NF >= 3 && $1 == d) {
+            print d " = " w; mapped = 1; next
+        }
+        if (inmap && NF && line !~ /^[[:space:]]/ && line !~ /^#/ && !mapped) {
+            print d " = " w; mapped = 1
+        }
+        print line
+    }
+    END {
+        if (!path && !inmap) {
+            print "webroot_path = " w ","
+            print "[[webroot_map]]"
+            print d " = " w
+        }
+    }
+    ' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+    cat "$tmp" > "$conf" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    return 0
 }
 
 safe_deploy_hook_test() {
@@ -958,7 +1033,11 @@ STUB_EOF
     chmod +x "$stub"/*
     # All selections are zero: the hook must not restart any service.
     printf 'xray_tls_domain: %s\nsel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 0\n' "$domain" > "$d/.settings"
-    local sp; sp=$(shell_path "$stub")
+    local sp="$stub"
+    case "$sp" in
+        /*) ;;
+        *) if command -v cygpath >/dev/null 2>&1; then sp=$(cygpath -u "$sp"); fi ;;
+    esac
     PATH="$sp:$PATH" XRAY_SETTINGS="$d/.settings" XRAY_TLS_DIR="$dest" \
       XRAY_SUBS_TLS_DIR="$subsdest" XRAY_GROUP="$(id -gn 2>/dev/null || echo root)" \
       SUBS_DOMAIN_FILE="$d/no-subs" HY2_CONFIG_FILE="$d/no-hy2" \
@@ -1532,7 +1611,7 @@ tls_verify_ports_for_selection() {
 # DOMAIN, verifies the trusted chain, and checks SAN for the expected domain.
 verify_external_tls() {
     local ip="$1" port="$2" domain="$3" sni="${4:-$3}"
-    local raw cert validity hostcheck san chain foreign store
+    local raw cert validity hostcheck san chain foreign
     have openssl || { core_err "openssl не найден для проверки TLS."; return 1; }
     raw=$(printf '\n' | openssl s_client -connect "$ip:$port" -servername "$sni" 2>/dev/null) || {
         core_err "TLS-подключение к $ip:$port (SNI=$sni) не удалось."; return 1; }
@@ -1548,12 +1627,11 @@ verify_external_tls() {
     san=$(printf '%s\n' "$cert" | sed -n '/Subject Alternative Name/,+1p')
     [[ "$san" == *"$domain"* ]] || {
         core_err "SAN сертификата не содержит ожидаемый домен $domain: ${san:-<пусто>}"; return 1; }
-    # Trusted chain: verify with the system CA store from a temporary file.
-    store=$(mktemp) || { core_err "Не удалось создать временный файл для цепочки."; return 1; }
-    printf '%s\n' "$raw" > "$store"
-    chain=$(openssl verify -purpose sslserver -CApath /etc/ssl/certs "$store" 2>&1); local rc=$?
-    rm -f "$store"
-    [[ "$rc" == 0 ]] || {
+    # Trusted chain: use s_client's own verification result. Re-verifying the
+    # dumped PEM bundle with `openssl verify` loses server-sent intermediates
+    # (error 20) even when the handshake chain was fully verified.
+    chain=$(printf '%s\n' "$raw" | grep -m1 'Verify return code:' 2>/dev/null || true)
+    [[ "$chain" == *': 0 (ok)'* ]] || {
         core_err "Цепочка доверия сертификата с $ip:$port не подтверждена: ${chain:-неизвестная ошибка}."; return 1; }
     printf '%s\n' "$cert" | grep -qi 'Issuer:' || {
         core_err "Не удалось определить издателя сертификата с $ip:$port."; return 1; }

@@ -1103,6 +1103,41 @@ EOF
     local cmd; cmd=$(PATH="$sp:$PATH" certbot_renew_check_cmd 2>/dev/null) || cmd=""
     assert_contains "renew check uses --run-deploy-hooks when supported" '--run-deploy-hooks' "$cmd"
     assert_contains "renew check keeps --dry-run" '--dry-run' "$cmd"
+
+    # P1-7: legacy standalone lineage + local nginx both want port 80.
+    # The mandatory dry-run must use the ACME webroot explicitly.
+    local old_webroot="${ACME_WEBROOT:-}"
+    ACME_WEBROOT="$d/acme webroot"
+    cmd=$(PATH="$sp:$PATH" certbot_renew_check_cmd 2>/dev/null) || cmd=""
+    assert_contains "renew check forces webroot" '--webroot -w' "$cmd"
+    assert_contains "renew check quotes webroot with spaces" 'acme\ webroot' "$cmd"
+    cat > "$stub/certbot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$d/renew-args.txt"
+EOF
+    chmod +x "$stub/certbot"
+    PATH="$sp:$PATH" bash -c "$cmd" >/dev/null 2>&1 || true
+    assert_contains "webroot flag reaches certbot" '--webroot' "$(cat "$d/renew-args.txt" 2>/dev/null || true)"
+    assert_contains "webroot path stays one argument" "$d/acme webroot" "$(cat "$d/renew-args.txt" 2>/dev/null || true)"
+
+    local rd="$d/renewal"; mkdir -p "$rd"
+    cat > "$rd/vpn.example.com.conf" <<EOF
+# renew_before_expiry = 30 days
+version = 2.9.0
+[renewalparams]
+account = abcdef
+authenticator = standalone
+server = https://acme-v02.api.letsencrypt.org/directory
+EOF
+    LE_RENEWAL_DIR="$rd" certbot_renewal_use_webroot vpn.example.com "$ACME_WEBROOT" || true
+    local rc1; rc1=$(cat "$rd/vpn.example.com.conf")
+    assert_contains "renewal conf switched to webroot" 'authenticator = webroot' "$rc1"
+    assert_contains "renewal conf records webroot path" 'webroot_path = ' "$rc1"
+    assert_contains "renewal conf maps domain to webroot" "vpn.example.com = $ACME_WEBROOT" "$rc1"
+    LE_RENEWAL_DIR="$rd" certbot_renewal_use_webroot vpn.example.com "$ACME_WEBROOT" || true
+    assert_eq "renewal normalization is idempotent" "1" "$(grep -c '^vpn.example.com = ' "$rd/vpn.example.com.conf")"
+    ACME_WEBROOT="$old_webroot"
+
     cat > "$stub/certbot" <<'EOF'
 #!/bin/sh
 printf 'certbot 1.x\n--dry-run            simulate renewal\n'
@@ -1119,6 +1154,24 @@ EOF
     local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
     assert_contains "installer selects renew command" 'certbot_renew_check_cmd' "$inst"
     assert_contains "installer has safe hook fallback" 'safe_deploy_hook_test' "$inst"
+
+    # P1-8: the installer must not call a helper that only exists in the test
+    # harness, and TLS checks must wait for the freshly restarted listener.
+    assert_not_contains "installer has no test-only shell_path call" 'shell_path' "$inst"
+    assert_contains "installer waits for TLS endpoint" 'wait_for_tls_endpoint' "$inst"
+    cat > "$stub/openssl" <<EOF
+#!/bin/sh
+f="$d/tls-attempts"
+n=\$(cat "\$f" 2>/dev/null || echo 0)
+n=\$((n + 1)); echo "\$n" > "\$f"
+[ "\$n" -ge 3 ] && exit 0 || exit 1
+EOF
+    chmod +x "$stub/openssl"
+    assert_eq "TLS probe retries a late listener" "0" \
+        "$(PATH="$sp:$PATH" wait_for_tls_endpoint 192.0.2.1 443 vpn.example.com 5 >/dev/null 2>&1; echo $?)"
+    assert_eq "TLS probe made three attempts" "3" "$(cat "$d/tls-attempts")"
+    rm -f "$stub/openssl"
+
     local rl; rl=$(grep -nF 'Обязательная проверка обновления' "$ROOT/xray-manager-subscription.sh" | tail -1)
     assert_contains "renew failure aborts installation" 'die' "$rl"
     assert_not_contains "renew failure is not just a warning" 'ВНИМАНИЕ: certbot renew' "$inst"
@@ -1405,6 +1458,11 @@ case "$1" in
       if [ "$1" = "-servername" ]; then sni=$2; fi
       shift
     done
+    if [ "${VERIFY_MODE:-ok}" = bad ]; then
+      printf 'Verify return code: 20 (unable to get local issuer certificate)\n'
+    else
+      printf 'Verify return code: 0 (ok)\n'
+    fi
     case "$sni" in
       vpn.example.com) printf 'CERTDATA\n' ;;
       xray-probe.invalid)
@@ -1429,6 +1487,10 @@ EOF
     out=$(PATH="$sp:$PATH" MAIN_SAN=vpn.example.com verify_external_tls 203.0.113.5 443 vpn.example.com 2>&1)
     assert_true "valid external TLS check passes" "$?"
     assert_contains "check reports real connection" '203.0.113.5:443' "$out"
+    out=$(PATH="$sp:$PATH" MAIN_SAN=vpn.example.com VERIFY_MODE=bad \
+        verify_external_tls 203.0.113.5 443 vpn.example.com 2>&1)
+    assert_false "unverified chain rejected" "$?"
+    assert_contains "chain failure explained" 'Цепочка доверия' "$out"
     out=$(PATH="$sp:$PATH" MAIN_SAN=other.example.com verify_external_tls 203.0.113.5 443 vpn.example.com 2>&1)
     assert_false "wrong SAN rejected" "$?"
     assert_contains "wrong SAN explained" 'SAN' "$out"
@@ -1612,6 +1674,7 @@ case "\$1" in
   s_client)
     sni=""; prev=""
     for a in "\$@"; do [ "\$prev" = "-servername" ] && sni="\$a"; prev="\$a"; done
+    printf 'Verify return code: 0 (ok)\n'
     if [ "\$sni" = "xray-probe.invalid" ]; then
       [ "\${FOREIGN_MODE:-reject}" != leak ] || { printf 'FOREIGNDATA\\n'; exit 0; }
       exit 0

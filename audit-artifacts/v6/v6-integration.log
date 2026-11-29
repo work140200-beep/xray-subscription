@@ -1,0 +1,125 @@
+tests/integration-test.sh: line 95: python3: command not found
+  FAIL extract xrayctl :: empty
+chmod: cannot access 'C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl': No such file or directory
+
+=== xray-check transport combinations ===
+  ok   xray-check tcp-only no local-outside-function error
+  ok   xray-check tcp-only no unbound variable error
+  FAIL xray-check tcp-only reports domain :: missing <vpn.example.com> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   xray-check xhttp-only no local-outside-function error
+  ok   xray-check xhttp-only no unbound variable error
+  FAIL xray-check xhttp-only reports domain :: missing <vpn.example.com> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   xray-check hy2-only no local-outside-function error
+  ok   xray-check hy2-only no unbound variable error
+  FAIL xray-check hy2-only reports domain :: missing <vpn.example.com> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+
+=== TCP (tcp=1 xhttp=0 hy2=0 tls) ===
+  FAIL TCP userlist :: missing <main> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL TCP mainuser link count :: expected <1> got <0>
+  ok   TCP no xhttp link
+  ok   TCP no hy2 link
+  ok   TCP no insecure
+  ok   TCP no foreign SNI
+  FAIL TCP users after newuser :: expected <2> got <1>
+  FAIL TCP newuser bob link :: missing <bob> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   TCP xray inbound count
+  ok   TCP no hy2 config file
+  FAIL TCP subscription create :: missing <sub.example.com> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL TCP subscription file :: not written
+  ok   TCP users after rmuser
+  FAIL TCP hy2restart hidden :: missing <не установлен> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL TCP setcascade tls :: missing <Каскад настроен> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   TCP cascade no reality settings
+  ok   TCP unset cascade
+  FAIL TCP routingmode enabled :: missing <включена> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL TCP routingmode default cascade :: expected <cascade> got <direct>
+  FAIL TCP disable_routing done :: missing <default=direct> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   TCP disable_routing default direct
+  ok   TCP disable_routing no cascade rule
+  ok   TCP disable_routing no cascade outbound
+  ok   TCP disable keeps inbounds
+  ok   TCP disable keeps log
+  ok   TCP disable keeps policy
+  ok   TCP disable_routing keeps block rule
+
+=== subscription operations ===
+  FAIL sub create url :: missing <sub.example.com> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL sub create file :: expected <yes> got <no>
+  FAIL sub add-client :: missing <Клиент добавлен> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+jq: error: Could not open file C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/etc/xray/subscriptions/: Permission denied
+  FAIL sub add-client count :: expected <2> got <>
+  FAIL sub view link count :: expected <6> got <0>
+  ok   sub list token
+  FAIL sub remove-client :: missing <Клиент удалён> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+jq: error: Could not open file C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/etc/xray/subscriptions/: Permission denied
+  FAIL sub remove-client count :: expected <1> got <>
+  ok   sub delete file
+  FAIL sub interactive menu :: missing <Управление подписками> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  FAIL sub interactive create :: missing <Подписка:> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+
+=== reality precheck ===
+  ok   reality precheck rc
+  ok   reality precheck tested 2 configs
+
+=== nginx default site (Ubuntu/Debian) ===
+  ok   acme vhost generated
+  ok   distro default site preserved
+  ok   exactly one default_server remains
+  ok   acme vhost uses own server_name
+  ok   acme vhost not default_server
+  ok   HTTP-01 location present
+
+=== xrayctl acme_webroot (own-nginx / existing-webroot) ===
+  FAIL setdomain uses stored webroot (own-nginx) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  FAIL setsubdomain uses stored webroot (own-nginx) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  FAIL fixcert uses stored webroot (own-nginx) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  FAIL setdomain uses stored webroot (existing-webroot) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  FAIL setsubdomain uses stored webroot (existing-webroot) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  FAIL fixcert uses stored webroot (existing-webroot) :: missing <-w C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/acme-webroot> in []
+  ok   fixcert rejects missing webroot dir
+  FAIL missing webroot explained :: missing <webroot> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   no certbot call with missing webroot
+
+=== Hysteria-only deploy-hook renewal ===
+tests/integration-test.sh: line 429: python3: command not found
+chmod: cannot access 'C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/generated-hook.sh': No such file or directory
+  FAIL hy2-only renewal succeeds without Xray :: bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/generated-hook.sh: No such file or directory 
+  FAIL hy2-only renewal restarts hysteria :: missing <restart hysteria-server> in []
+  ok   hy2-only renewal never restarts xray
+
+=== existing-webroot: nginx / apache challenge serving ===
+  ok   HTTP-01 verified with nginx
+  ok   challenge cleaned with nginx
+  ok   HTTP-01 verified with apache
+  ok   challenge cleaned with apache
+
+=== setsubdomain existing-webroot: real URL proof ===
+  ok   A: strings-only config rejected
+  FAIL A: explains publication requirement :: missing <Публикация подписок не подтверждена> in [bash: C:/Users/ADMINI~1/AppData/Local/Temp/xray-integration.A6ElZ6/bin/xrayctl: No such file or directory]
+  ok   A: certbot not called
+  ok   A: no nginx reload
+  ok   A: no subscription domain saved
+  ok   A: foreign config unchanged
+  ok   B: broken /sub/ route rejected
+  ok   B: certbot not called
+  ok   B: no nginx reload
+  ok   B: no subscription domain saved
+  FAIL B: uses --resolve :: missing <--resolve> in []
+  ok   D: TLS/domain mismatch rejected
+  ok   D: certbot not called
+  ok   D: no nginx reload
+  ok   D: no subscription domain saved
+  ok   D: probe never used -k
+  FAIL C: setsubdomain succeeds :: expected <0> got <127>
+  FAIL C: certbot called for subscription domain :: missing <-d subs.example.com> in []
+  FAIL C: subscription domain saved :: expected <subs.example.com> got <>
+  ok   C: foreign config unchanged
+  ok   C: no nginx reload in existing-webroot
+  ok   C: no extra vhost created
+  ok   C: probe file cleaned up
+  skip C: deploy-hook assertions — нет python3 для извлечения xrayctl
+  skip D-fail: нет python3 для извлечения xrayctl
+
+========================================
+INTEGRATION PASS=57 FAIL=38
+FAILED: extract xrayctl xray-check tcp-only reports domain xray-check xhttp-only reports domain xray-check hy2-only reports domain TCP userlist TCP mainuser link count TCP users after newuser TCP newuser bob link TCP subscription create TCP subscription file TCP hy2restart hidden TCP setcascade tls TCP routingmode enabled TCP routingmode default cascade TCP disable_routing done sub create url sub create file sub add-client sub add-client count sub view link count sub remove-client sub remove-client count sub interactive menu sub interactive create setdomain uses stored webroot (own-nginx) setsubdomain uses stored webroot (own-nginx) fixcert uses stored webroot (own-nginx) setdomain uses stored webroot (existing-webroot) setsubdomain uses stored webroot (existing-webroot) fixcert uses stored webroot (existing-webroot) missing webroot explained hy2-only renewal succeeds without Xray hy2-only renewal restarts hysteria A: explains publication requirement B: uses --resolve C: setsubdomain succeeds C: certbot called for subscription domain C: subscription domain saved

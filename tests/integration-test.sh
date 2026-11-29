@@ -1,0 +1,712 @@
+#!/bin/bash
+# Isolated integration tests for the GENERATED xrayctl command.
+# Extracts it from the installer, rewrites absolute paths to a scratch tree,
+# stubs systemctl/xray/certbot/nginx and runs all 7 transport combinations.
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INSTALLER="$ROOT/xray-manager-subscription.sh"
+CORE="$ROOT/xray-core.sh"
+# Portable scratch + tool discovery. No user-specific absolute paths: works on
+# Ubuntu/GitHub Actions and on MSYS (where TMPDIR=/tmp maps to the OS temp dir).
+: "${TMPDIR:=/tmp}"
+# Native Windows binaries (python3.exe) need a Windows path; POSIX shells need a shell path.
+host_path() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+shell_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s' "$1"; fi ;;
+    esac
+}
+# On MSYS, make TMPDIR a mixed C:/... path so native Windows tools (jq.exe,
+# xray.exe, python3.exe) can open mktemp files created by the shell.
+if command -v cygpath >/dev/null 2>&1; then TMPDIR=$(cygpath -m "$TMPDIR"); fi
+export TMPDIR
+if [[ -n "${TOOLS_DIR:-}" ]]; then
+    toolshell=$(shell_path "$TOOLS_DIR")
+    export PATH="$toolshell:$toolshell/xray:$PATH"
+else
+    for cand in "${TMPDIR%/}/xray-tools" "/tmp/xray-tools"; do
+        if [[ -x "$cand/jq" || -x "$cand/jq.exe" ]]; then
+            p=$(shell_path "$cand")
+            export PATH="$p:$p/xray:$PATH"; break
+        fi
+    done
+fi
+
+SCRATCH=$(mktemp -d "${TMPDIR%/}/xray-integration.XXXXXX")
+ETC="$SCRATCH/etc/xray"; BIN="$SCRATCH/bin"; HY2ETC="$SCRATCH/etc/hysteria"
+WEB="$SCRATCH/www/subs"; STUB="$SCRATCH/stub"; NGINX="$SCRATCH/nginx"
+mkdir -p "$ETC" "$BIN" "$HY2ETC" "$WEB" "$STUB" "$NGINX"
+export XRAY_ETC="$ETC" USERS_FILE="$ETC/users.json" SETTINGS_FILE="$ETC/.settings" \
+       CONFIG_FILE="$ETC/config.json" HY2_ETC="$HY2ETC" HY2_CONFIG_FILE="$HY2ETC/config.yaml"
+# Test-only: these runs have no real HTTPS endpoint; the real endpoint check is
+# exercised separately in tests/run-tests.sh SLICE 45 with a local TLS server.
+export XRAY_SKIP_ENDPOINT_CERT_CHECK=1
+
+PASS=0; FAIL=0; FAILED=""
+ok() { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); FAILED="$FAILED $1"; printf '  FAIL %s :: %s\n' "$1" "${2:-}"; }
+assert_eq() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1" "expected <$2> got <$3>"; fi; }
+# assert_true NAME EXIT_CODE [MESSAGE] — 0 means success. Never let a missing
+# helper turn a failed assertion into a silent pass (or "command not found").
+assert_true() {
+    local name="$1" code="$2" msg="${3:-}"
+    if [[ "$code" == "0" ]]; then ok "$name"; else bad "$name" "${msg:-exit $code}"; fi
+}
+assert_contains() { if [[ "$3" == *"$2"* ]]; then ok "$1"; else bad "$1" "missing <$2> in [$(printf '%s' "$3" | tr '\n' ' ' | cut -c1-180)]"; fi; }
+assert_not_contains() { if [[ "$3" != *"$2"* ]]; then ok "$1"; else bad "$1" "unexpected <$2>"; fi; }
+assert_false() { if [[ "$2" != 0 ]]; then ok "$1"; else bad "$1" "expected failure but succeeded"; fi; }
+
+# ── stubs (never touch the host) ─────────────────────────────────────────────
+cat > "$STUB/systemctl" <<'EOF'
+#!/bin/bash
+[[ "$1" == "is-active" ]] && exit 0
+exit 0
+EOF
+cat > "$STUB/xray" <<'EOF'
+#!/bin/bash
+case "$1" in
+  uuid) printf '11111111-1111-4111-8111-111111111111\n' ;;
+  x25519) printf 'PrivateKey: privstub\nPassword: pubstub\n' ;;
+  run) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+cat > "$STUB/certbot" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$STUB/qrencode" <<'EOF'
+#!/bin/bash
+printf '[QR]\n'
+EOF
+cat > "$STUB/nginx" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$STUB"/*
+STUB_PATH=$(shell_path "$STUB")
+
+# ── extract generated xrayctl from installer ────────────────────────────────
+# Native Windows python needs a Windows path; POSIX python takes the shell path.
+py_installer=$(host_path "$INSTALLER")
+python3 - "$py_installer" "$(host_path "$BIN/xrayctl")" "$ETC" "$BIN" "$WEB" "$NGINX" <<'PY'
+import sys,re
+src, dst, etc, bindir, web, nginx = sys.argv[1:]
+s=open(src,encoding='utf-8').read()
+m=re.search(r'^cat > "\$BIN_DIR/xrayctl" <<\'XRAYCTL_EOF\'\n(.*?)^XRAYCTL_EOF$', s, re.M|re.S)
+if not m:
+    raise SystemExit('xrayctl heredoc not found')
+body=m.group(1)
+# Replace only xrayctl's own absolute assignments with the scratch tree.
+body=body.replace('ROOT_DIR="/usr/local/etc/xray"; BIN_DIR="/usr/local/bin"',
+                  f'ROOT_DIR="{etc}"; BIN_DIR="{bindir}"')
+body=body.replace('SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="/var/www/xray-subscriptions"',
+                  f'SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="{web}"')
+body=body.replace('/usr/local/bin/xrayctl', f'{bindir}/xrayctl')
+body=body.replace('/usr/local/etc/xray/lib.sh', f'{etc}/lib.sh')
+body=body.replace('/etc/nginx/sites-available/xray-subscriptions',
+                  f'{nginx}/xray-subscriptions')
+body=body.replace('/usr/local/bin/hysteria', f'{bindir}/hysteria')
+open(dst,'w',encoding='utf-8',newline='\n').write(body)
+PY
+if [[ ! -s "$BIN/xrayctl" ]]; then bad "extract xrayctl" "empty"; else ok "extract xrayctl"; fi
+chmod +x "$BIN/xrayctl"
+cp "$CORE" "$ETC/lib.sh"
+# Generate the REAL deploy-hook script; the stub certbot below executes it so
+# scenario C no longer depends on a certbot stub that never runs the hook.
+# shellcheck source=/dev/null
+source "$CORE"
+gen_deploy_hook > "$SCRATCH/hook"
+V6_LIVE="$SCRATCH/v6-live/subs.example.com"; mkdir -p "$V6_LIVE"
+printf 'V6-CERT\n' > "$V6_LIVE/fullchain.pem"; printf 'V6-KEY\n' > "$V6_LIVE/privkey.pem"
+printf 'CERTBOT_HOOK_LOG=%s\n' "$SCRATCH/ew-hook.log" >/dev/null
+
+# minimal fake hysteria binary so hy2restart passes its existence check
+printf '#!/bin/bash\nexit 0\n' > "$BIN/hysteria"; chmod +x "$BIN/hysteria"
+
+run_ctl() { PATH="$STUB_PATH:$PATH" bash "$BIN/xrayctl" "$@" 2>&1; }
+
+# ── xray-check runs for every transport combination without Bash errors ─────
+printf '\n=== xray-check transport combinations ===\n'
+for tc in \
+    'tcp-only|1|0|0|2043|0' \
+    'xhttp-only|0|1|0|0|2044' \
+    'hy2-only|0|0|1|0|0'; do
+    IFS='|' read -r tdesc ttcp txhttp thy ttcpport txhttpport <<<"$tc"
+    cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: $ttcp
+sel_xhttp: $txhttp
+sel_hy2: $thy
+security: tls
+domain: vpn.example.com
+email: admin@example.com
+xhttp_path: /
+tcp_port: $ttcpport
+xhttp_port: $txhttpport
+acme_mode: own-nginx
+acme_webroot: $WEB
+EOF
+    chk_out=$(run_ctl xray-check)
+    assert_not_contains "xray-check $tdesc no local-outside-function error" \
+        'can only be used in a function' "$chk_out"
+    assert_not_contains "xray-check $tdesc no unbound variable error" \
+        'unbound variable' "$chk_out"
+    assert_contains "xray-check $tdesc reports domain" \
+        'vpn.example.com' "$chk_out"
+done
+
+# ── all seven combinations ───────────────────────────────────────────────────
+while IFS='|' read -r desc st sx hy sec; do
+    [[ -z "$desc" ]] && continue
+    printf '\n=== %s (tcp=%s xhttp=%s hy2=%s %s) ===\n' "$desc" "$st" "$sx" "$hy" "$sec"
+    cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: $st
+sel_xhttp: $sx
+sel_hy2: $hy
+security: $sec
+domain: vpn.example.com
+email: admin@example.com
+tcp_port: 443
+xhttp_port: 8443
+hy2_port: 443
+cert_file: $ETC/tls/fullchain.pem
+key_file: $ETC/tls/privkey.pem
+shortid: aaaaaaaaaaaaaaaa
+reality_public: pubstub
+fp: chrome
+mask_path: /mask
+mask_local_port: 8444
+shortids: ["aaaaaaaaaaaaaaaa"]
+hy2_port: 443
+hy2_obfs: no
+hy2_cert: $ETC/tls/fullchain.pem
+hy2_key: $ETC/tls/privkey.pem
+EOF
+    rm -f "$HY2_CONFIG_FILE" "$CONFIG_FILE"
+    mkdir -p "$ETC/tls" "$ETC/subscriptions" "$HY2ETC"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=vpn.example.com" \
+        -keyout "$ETC/tls/privkey.pem" -out "$ETC/tls/fullchain.pem" >/dev/null 2>&1
+    printf 'vpn.example.com\n' > "$ETC/server-address"
+    printf 'sub.example.com\n' > "$ETC/subscription-domain"
+    printf 'https\n' > "$ETC/subscription-scheme"
+    printf '%s\n' '{"clients":[{"email":"main","uuid":"11111111-1111-4111-8111-111111111111","status":"active"}]}' > "$USERS_FILE"
+
+    out=$(run_ctl sync_all_services 2>&1) || true
+    # sync_all_services is not a subcommand; call via lib directly in-process
+    PATH="$STUB_PATH:$PATH" bash -c "source '$ETC/lib.sh'; SESETTINGS_FILE='$SETTINGS_FILE'; SETTINGS_FILE='$SETTINGS_FILE'; sync_all_services" >/dev/null 2>&1 \
+        || bad "$desc sync" "sync failed"
+
+    # userlist / mainuser / sharelink
+    out=$(run_ctl userlist 2>&1)
+    assert_contains "$desc userlist" "main" "$out"
+    out=$(run_ctl mainuser 2>&1)
+    links=$(printf '%s\n' "$out" | grep -c '://' || true)
+    want=$(( st + sx + hy ))
+    assert_eq "$desc mainuser link count" "$want" "$links"
+    if [[ "$sx" == 0 ]]; then assert_not_contains "$desc no xhttp link" "type=xhttp" "$out"; fi
+    if [[ "$hy" == 0 ]]; then assert_not_contains "$desc no hy2 link" "hysteria2://" "$out"; fi
+    assert_not_contains "$desc no insecure" "insecure=1" "$out"
+    assert_not_contains "$desc no foreign SNI" "ycombinator" "$out"
+
+    # create user
+    out=$(printf 'bob@example.com\n' | run_ctl newuser 2>&1)
+    assert_eq "$desc users after newuser" "2" "$(jq '.clients|length' "$USERS_FILE")"
+    assert_contains "$desc newuser bob link" "bob" "$out"
+
+    if [[ "$st" == 0 && "$sx" == 0 ]]; then
+        assert_eq "$desc hy2-only: no xray config" "no" "$([[ -e "$CONFIG_FILE" ]] && echo yes || echo no)"
+    fi
+
+    # config reflects selection
+    if [[ -f "$CONFIG_FILE" ]]; then
+        assert_eq "$desc xray inbound count" "$(( st + sx ))" "$(jq '.inbounds|length' "$CONFIG_FILE")"
+        if [[ "$hy" == 0 ]]; then
+            assert_eq "$desc no hy2 config file" "no" "$([[ -f "$HY2_CONFIG_FILE" ]] && echo yes || echo no)"
+        fi
+    fi
+
+    # subscription create + list
+    uid=$(jq -r '.clients[1].uuid' "$USERS_FILE")
+    out=$(run_ctl subscription create "$uid" "bob@example.com" 2>&1)
+    assert_contains "$desc subscription create" "sub.example.com" "$out"
+    token=$(jq -r '.token' "$ETC/subscriptions/"* 2>/dev/null | head -1)
+    if [[ -n "$token" && -f "$WEB/$token" ]]; then
+        decoded=$(base64 -d < "$WEB/$token" 2>/dev/null)
+        assert_eq "$desc subscription link count" "$(( (st+sx+hy) ))" "$(printf '%s\n' "$decoded" | grep -c '://' || true)"
+    else
+        bad "$desc subscription file" "not written"
+    fi
+
+    # remove user
+    out=$(printf '2\n' | run_ctl rmuser 2>&1)
+    assert_eq "$desc users after rmuser" "1" "$(jq '.clients|length' "$USERS_FILE")"
+
+    # transport-specific commands
+    if [[ "$hy" == 1 ]]; then
+        out=$(run_ctl hy2restart 2>&1)
+        assert_contains "$desc hy2restart" "активен" "$out"
+    else
+        out=$(run_ctl hy2restart 2>&1 || true)
+        assert_contains "$desc hy2restart hidden" "не установлен" "$out"
+    fi
+    if [[ "$st" == 1 || "$sx" == 1 ]]; then
+        parse_cascade_test="vless://abc@1.2.3.4:443?security=tls&type=tcp&sni=sub.example.com#up"
+        out=$(printf '%s\n' "$parse_cascade_test" | run_ctl setcascade 2>&1)
+        assert_contains "$desc setcascade tls" "Каскад настроен" "$out"
+        assert_eq "$desc cascade no reality settings" "0" "$(jq '[.outbounds[]|select(.tag=="cascade")|.streamSettings.realitySettings]|map(select(.!=null))|length' "$CONFIG_FILE")"
+        out=$(run_ctl unsetcascade 2>&1)
+        assert_eq "$desc unset cascade" "0" "$(jq '[.outbounds[]|select(.tag=="cascade")]|length' "$CONFIG_FILE")"
+
+        # P1: enable cascade -> routingmode -> disable_routing must really
+        # switch the default outbound back to direct and kill the cascade.
+        out=$(printf '%s\n' "$parse_cascade_test" | run_ctl setcascade 2>&1)
+        out=$(run_ctl routingmode 2>&1)
+        assert_contains "$desc routingmode enabled" "включена" "$out"
+        assert_eq "$desc routingmode default cascade" "cascade" "$(jq -r '.routing.rules[-1].outboundTag' "$CONFIG_FILE")"
+        out=$(run_ctl disable_routing 2>&1)
+        assert_contains "$desc disable_routing done" "default=direct" "$out"
+        assert_eq "$desc disable_routing default direct" "direct" "$(jq -r '.routing.rules[-1].outboundTag' "$CONFIG_FILE")"
+        assert_eq "$desc disable_routing no cascade rule" "0" "$(jq '[.routing.rules[]|select(.outboundTag=="cascade")]|length' "$CONFIG_FILE")"
+        assert_eq "$desc disable_routing no cascade outbound" "0" "$(jq '[.outbounds[]|select(.tag=="cascade")]|length' "$CONFIG_FILE")"
+        assert_eq "$desc disable keeps inbounds" "yes" "$(jq -e '.inbounds|length>0' "$CONFIG_FILE" >/dev/null && echo yes)"
+        assert_eq "$desc disable keeps log" "yes" "$(jq -e 'has("log")' "$CONFIG_FILE" >/dev/null && echo yes)"
+        assert_eq "$desc disable keeps policy" "yes" "$(jq -e 'has("policy")' "$CONFIG_FILE" >/dev/null && echo yes)"
+        assert_eq "$desc disable_routing keeps block rule" "yes" "$(jq -e '.routing.rules|any(.outboundTag=="block")' "$CONFIG_FILE" >/dev/null && echo yes)"
+    fi
+    rm -f "$ETC/subscriptions/"* "$WEB/"*
+done <<'EOT'
+TCP|1|0|0|tls
+XHTTP|0|1|0|tls
+HY2|0|0|1|tls
+TCP+XHTTP|1|1|0|tls
+TCP+HY2|1|0|1|tls
+XHTTP+HY2|0|1|1|tls
+ALL|1|1|1|tls
+EOT
+
+# ── P1: full subscription management (all operations) ────────────────────────
+printf '\n=== subscription operations ===\n'
+rm -f "$ETC/subscriptions/"* "$WEB/"*
+sub_uuid=$(jq -r '.clients[0].uuid' "$USERS_FILE")
+out=$(run_ctl subscription create "$sub_uuid" "alice@example.com" 2>&1)
+assert_contains "sub create url" "sub.example.com" "$out"
+token=$(jq -r '.token' "$ETC/subscriptions/"* | head -1)
+assert_eq "sub create file" "yes" "$([[ -f "$ETC/subscriptions/$token" ]] && echo yes || echo no)"
+
+out=$(run_ctl subscription add-client "$token" "33333333-3333-4333-8333-333333333333" "bob@example.com" 2>&1)
+assert_contains "sub add-client" "Клиент добавлен" "$out"
+assert_eq "sub add-client count" "2" "$(jq '.clients|length' "$ETC/subscriptions/$token")"
+out=$(run_ctl subscription view "$token" 2>&1)
+assert_eq "sub view link count" "6" "$(printf '%s\n' "$out" | grep -c '://' || true)"
+out=$(run_ctl subscription list 2>&1)
+assert_contains "sub list token" "$token" "$out"
+out=$(run_ctl subscription remove-client "$token" "33333333-3333-4333-8333-333333333333" 2>&1)
+assert_contains "sub remove-client" "Клиент удалён" "$out"
+assert_eq "sub remove-client count" "1" "$(jq '.clients|length' "$ETC/subscriptions/$token")"
+out=$(run_ctl subscription refresh-all 2>&1)
+out=$(run_ctl subscription delete "$token" 2>&1)
+assert_eq "sub delete file" "no" "$([[ -f "$ETC/subscriptions/$token" ]] && echo yes || echo no)"
+# interactive submenu: create, refresh, exit
+out=$(printf '1\n44444444-4444-4444-8444-444444444444\ncarol@example.com\n0\n' | run_ctl subscription 2>&1)
+assert_contains "sub interactive menu" "Управление подписками" "$out"
+assert_contains "sub interactive create" "Подписка:" "$out"
+
+# ── P1: REALITY TCP+XHTTP kernel precheck uses real configs ─────────────────
+printf '\n=== reality precheck ===\n'
+pre_log="$SCRATCH/precheck.log"; : > "$pre_log"
+cat > "$STUB/xray" <<EOF
+#!/bin/bash
+case "\$1" in
+  uuid) printf '11111111-1111-4111-8111-111111111111\n' ;;
+  x25519) printf 'PrivateKey: privstub\nPassword: pubstub\n' ;;
+  run) printf 'xray %s\n' "\$*" >> "$pre_log"; exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$STUB/xray"
+PATH="$STUB_PATH:$PATH" CONFIG_FILE="$ETC/config.json" SECURITY=reality DOMAIN=vpn.example.com \
+  REALITY_PRIVATE=privstub REALITY_PUBLIC=pubstub SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]' \
+  MASK_PATH=/m MASK_LOCAL_PORT=8444 FP=chrome PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 \
+  bash -c "source '$ETC/lib.sh'; reality_kernel_precheck" >/dev/null 2>&1
+assert_eq "reality precheck rc" "0" "$?"
+assert_eq "reality precheck tested 2 configs" "2" "$(grep -c 'run -test' "$pre_log" 2>/dev/null || true)"
+
+
+# ── P0-1: clean Ubuntu/Debian nginx config with the distro default site ────
+printf '\n=== nginx default site (Ubuntu/Debian) ===\n'
+NS="$SCRATCH/nginx-sites"; mkdir -p "$NS/available" "$NS/enabled" "$SCRATCH/acme"
+cat > "$NS/available/default" <<'DEFCFG'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    root /var/www/html;
+}
+DEFCFG
+PATH="$STUB_PATH:$PATH" bash -c "source '$ETC/lib.sh'; gen_acme_vhost vpn.example.com '$SCRATCH/acme' sub.example.com" \
+  > "$NS/available/xray-acme" 2>"$SCRATCH/vhost.err"
+assert_true "acme vhost generated" "$([[ -s "$NS/available/xray-acme" ]] && echo 0 || echo 1)"
+assert_eq "distro default site preserved" "yes" "$([[ -f "$NS/available/default" ]] && echo yes || echo no)"
+assert_eq "exactly one default_server remains" "1" "$(grep -rl default_server "$NS/available" 2>/dev/null | wc -l | tr -d ' ')"
+assert_contains "acme vhost uses own server_name" "server_name vpn.example.com" "$(cat "$NS/available/xray-acme")"
+assert_not_contains "acme vhost not default_server" "default_server" "$(cat "$NS/available/xray-acme")"
+assert_contains "HTTP-01 location present" ".well-known/acme-challenge" "$(cat "$NS/available/xray-acme")"
+
+# ── P0-2: xrayctl certificate commands in a separate shell, both ACME modes ─
+printf '\n=== xrayctl acme_webroot (own-nginx / existing-webroot) ===\n'
+P02STUB="$SCRATCH/p02stub"; WEBROOT="$SCRATCH/acme-webroot"
+mkdir -p "$P02STUB" "$WEBROOT"
+cat > "$P02STUB/certbot" <<EOF
+#!/bin/bash
+printf 'certbot %s\\n' "\$*" >> "$SCRATCH/certbot.log"
+exit 0
+EOF
+cat > "$P02STUB/python3" <<'EOF'
+#!/bin/bash
+printf '203.0.113.5\n'
+EOF
+cat > "$P02STUB/install" <<'EOF'
+#!/bin/bash
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    -m|-o|-g) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+src=$1; shift; dest=${1:-}
+[ -n "$dest" ] && { mkdir -p "$(dirname "$dest")" 2>/dev/null; printf 'DUMMY\n' > "$dest" 2>/dev/null || true; }
+exit 0
+EOF
+chmod +x "$P02STUB"/*
+P02PATH=$(shell_path "$P02STUB")
+printf '{}\n' > "$CONFIG_FILE"
+for mode in own-nginx existing-webroot; do
+    printf '203.0.113.5\n' > "$ETC/server-address"
+    : > "$SCRATCH/certbot.log"
+    cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: 1
+sel_xhttp: 1
+sel_hy2: 0
+security: tls
+domain: vpn.example.com
+email: admin@example.com
+tcp_port: 443
+xhttp_port: 8443
+hy2_port: 443
+acme_webroot: $WEBROOT
+cert_file: $ETC/tls/fullchain.pem
+key_file: $ETC/tls/privkey.pem
+shortid: aaaaaaaaaaaaaaaa
+reality_public: pubstub
+fp: chrome
+mask_path: /mask
+mask_local_port: 8444
+shortids: ["aaaaaaaaaaaaaaaa"]
+hy2_obfs: no
+EOF
+    out=$(printf 'new.example.com\n' | PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" setdomain 2>&1)
+    assert_contains "setdomain uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
+    : > "$SCRATCH/certbot.log"
+    out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" setsubdomain subs.example.com 2>&1)
+    assert_contains "setsubdomain uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
+    : > "$SCRATCH/certbot.log"
+    out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" fixcert 2>&1)
+    assert_contains "fixcert uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
+done
+: > "$SCRATCH/certbot.log"
+sed -i "s|^acme_webroot: .*|acme_webroot: $SCRATCH/does-not-exist|" "$SETTINGS_FILE"
+out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" fixcert 2>&1)
+assert_false "fixcert rejects missing webroot dir" "$?"
+assert_contains "missing webroot explained" "webroot" "$out"
+assert_eq "no certbot call with missing webroot" "0" "$(wc -l < "$SCRATCH/certbot.log" | tr -d ' ')"
+
+# ── P0-3: Hysteria-only renewal with the hook generated by the installer ───
+printf '\n=== Hysteria-only deploy-hook renewal ===\n'
+python3 - "$(host_path "$INSTALLER")" "$(host_path "$SCRATCH/generated-hook.sh")" <<'PY'
+import sys,re
+s=open(sys.argv[1],encoding='utf-8').read()
+m=re.search(r"cat <<'HOOK_EOF'\n(.*?)^HOOK_EOF$",s,re.M|re.S)
+if not m: raise SystemExit('deploy hook heredoc not found')
+open(sys.argv[2],'w',encoding='utf-8',newline='\n').write(m.group(1))
+PY
+chmod +x "$SCRATCH/generated-hook.sh"
+HSTUB="$SCRATCH/hookstub"; mkdir -p "$HSTUB" "$SCRATCH/hooklive/vpn.example.com"
+printf 'H2CERT\n' > "$SCRATCH/hooklive/vpn.example.com/fullchain.pem"
+printf 'H2KEY\n' > "$SCRATCH/hooklive/vpn.example.com/privkey.pem"
+printf 'cert: %s/tls/fullchain.pem\n' "$SCRATCH" > "$SCRATCH/hy2.yaml"
+cat > "$HSTUB/certbot" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$HSTUB/systemctl" <<EOF
+#!/bin/sh
+printf 'systemctl %s\\n' "\$*" >> "$SCRATCH/hookcalls.log"
+exit 0
+EOF
+cat > "$HSTUB/install" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 1 ]; do src=$1; shift; done
+cp "$src" "$1" 2>/dev/null || true
+exit 0
+EOF
+chmod +x "$HSTUB"/*
+HPATH=$(shell_path "$HSTUB")
+: > "$SCRATCH/hookcalls.log"
+printf 'xray_tls_domain: vpn.example.com\nsel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 1\n' > "$SCRATCH/hooksettings"
+PATH="$HPATH:$PATH" XRAY_SETTINGS="$SCRATCH/hooksettings" XRAY_TLS_DIR="$SCRATCH/tls" \
+  XRAY_SUBS_TLS_DIR="$SCRATCH/tls-subs" XRAY_GROUP=xray SUBS_DOMAIN_FILE="$SCRATCH/no-subs" \
+  HY2_CONFIG_FILE="$SCRATCH/hy2.yaml" RENEWED_LINEAGE="$SCRATCH/hooklive/vpn.example.com" \
+  RENEWED_DOMAINS="vpn.example.com" bash "$SCRATCH/generated-hook.sh" > "$SCRATCH/hookout.log" 2>&1
+assert_true "hy2-only renewal succeeds without Xray" "$?" "$(tr '\n' ' ' < "$SCRATCH/hookout.log" | cut -c1-160)"
+assert_contains "hy2-only renewal restarts hysteria" "restart hysteria-server" "$(cat "$SCRATCH/hookcalls.log")"
+assert_not_contains "hy2-only renewal never restarts xray" "restart xray" "$(cat "$SCRATCH/hookcalls.log")"
+
+# ── P0-2 existing-webroot with Nginx and with Apache (HTTP-01 stub servers) ─
+printf '\n=== existing-webroot: nginx / apache challenge serving ===\n'
+for server in nginx apache; do
+    WR="$SCRATCH/webroot-$server"; mkdir -p "$WR/.well-known/acme-challenge" "$SCRATCH/webstub-$server"
+    cat > "$SCRATCH/webstub-$server/curl" <<EOF
+#!/bin/sh
+printf 'Server: $server\\n' >/dev/null
+for url do :; done
+rel=\${url##*/}
+cat "$WR/.well-known/acme-challenge/\$rel" 2>/dev/null || exit 7
+EOF
+    chmod +x "$SCRATCH/webstub-$server/curl"
+    wsp=$(shell_path "$SCRATCH/webstub-$server")
+    PATH="$wsp:$PATH" bash -c "source '$ETC/lib.sh'; verify_existing_webroot '$WR' vpn.example.com" \
+      >/dev/null 2>&1
+    assert_true "HTTP-01 verified with $server" "$?"
+    local_leftover=no
+    for f in "$WR/.well-known/acme-challenge"/*; do [[ -e "$f" ]] && local_leftover=yes; done
+    assert_eq "challenge cleaned with $server" "no" "$local_leftover"
+done
+
+# ── setsubdomain existing-webroot: REAL URL publication (scenarios A–F) ────
+printf '\n=== setsubdomain existing-webroot: real URL proof ===\n'
+EWSTUB="$SCRATCH/ewstub"; EWWR="$WEB"; EWSITES="$SCRATCH/ew-sites"
+mkdir -p "$EWSTUB" "$EWWR/.well-known/acme-challenge" "$EWSITES"
+MODE_FILE="$SCRATCH/ew-mode"
+CURL_LOG="$SCRATCH/ew-curl.log"
+CERTBOT_LOG="$SCRATCH/ew-certbot.log"
+NGINX_LOG="$SCRATCH/ew-nginx.log"
+
+# A realistic curl stub. It emulates a web server that:
+#  - has an HTTPS listener on the requested port only in modes no-route/tls-mismatch/ok
+#  - serves /sub/TOKEN from $WEB/TOKEN only in mode ok
+#  - rejects a certificate that does not match the domain only in tls-mismatch
+#  - records args so tests can prove --resolve is used and -k is NOT.
+cat > "$EWSTUB/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$CURL_LOG"
+resolve=0; insecure=0; url=""
+for a do
+    case "\$a" in
+        --resolve) resolve=1 ;;
+        -k|--insecure) insecure=1 ;;
+        https://*|http://*) url=\$a ;;
+    esac
+done
+[ "\$insecure" = 1 ] && exit 60
+mode=\$(cat "$MODE_FILE" 2>/dev/null)
+case "\$url" in
+  *acme-challenge*)
+    rel=\${url##*/}
+    [ "\$mode" = none ] && exit 7
+    cat "$EWWR/.well-known/acme-challenge/\$rel" 2>/dev/null || exit 7
+    exit 0 ;;
+  */sub/*) ;;
+  *) exit 22 ;;
+esac
+[ "\$resolve" = 1 ] || exit 6
+case "\$mode" in
+  none|strings-only) exit 7 ;;                 # no HTTPS listener
+  no-route) exit 22 ;;
+  tls-mismatch) exit 60 ;;
+  ok)
+    rel=\${url##*/}; cat "$EWWR/\$rel" 2>/dev/null || exit 22 ;;
+  *) exit 7 ;;
+esac
+EOF
+cat > "$EWSTUB/certbot" <<EOF
+#!/bin/sh
+printf 'certbot %s\n' "\$*" >> "$CERTBOT_LOG"
+case "\$*" in *certificates*) exit 0 ;; esac
+[ "\${CERTBOT_FAIL:-0}" = 1 ] && exit 1
+# Emulate certbot calling its deploy-hook on a successful issuance/renewal.
+if [ -n "\${V6_HOOK:-}" ]; then
+  PATH="\$V6_STUBPATH:\$PATH" RENEWED_LINEAGE="\$V6_LIVE" \
+  RENEWED_DOMAINS="subs.example.com" XRAY_SETTINGS="\$V6_SETTINGS" \
+  XRAY_TLS_DIR="\$V6_TLS" XRAY_SUBS_TLS_DIR="\$V6_SUBS_TLS" \
+  SUBS_DOMAIN_FILE="\$V6_SUBS_DOMAIN" NGINX_SUBS_SITE="\$V6_SITE" \
+  HY2_CONFIG_FILE="\$V6_HY2" sh "\$V6_HOOK" >> "\$V6_HOOK_LOG" 2>&1 || true
+fi
+exit 0
+EOF
+cat > "$EWSTUB/systemctl" <<EOF
+#!/bin/sh
+printf 'systemctl %s\n' "\$*" >> "$SCRATCH/ew-syscall.log"
+exit 0
+EOF
+cat > "$EWSTUB/install" <<EOF
+#!/bin/sh
+while [ "\$#" -gt 1 ]; do src=\$1; shift; done
+mkdir -p "\$(dirname "\$1")" 2>/dev/null || true
+cp "\$src" "\$1" 2>/dev/null || exit 1
+exit 0
+EOF
+cat > "$EWSTUB/nginx" <<EOF
+#!/bin/sh
+printf 'nginx %s\n' "\$*" >> "$NGINX_LOG"
+exit 0
+EOF
+cat > "$EWSTUB/python3" <<'EOF'
+#!/bin/sh
+printf '203.0.113.5\n'
+EOF
+cat > "$EWSTUB/openssl" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *s_client*) printf '%s\n' '-----BEGIN CERTIFICATE-----' 'V7-TEST-CERT' '-----END CERTIFICATE-----' ;;
+  *x509*) printf '%s\n' 'sha256 Fingerprint=AA:BB:CC:DD' ;;
+esac
+exit 0
+EOF
+chmod +x "$EWSTUB"/*
+ewpath=$(shell_path "$EWSTUB")
+
+cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: 1
+sel_xhttp: 0
+sel_hy2: 0
+security: tls
+domain: vpn.example.com
+email: admin@example.com
+tcp_port: 443
+xhttp_port: 0
+hy2_port: 443
+subs_port: 9443
+acme_mode: existing-webroot
+acme_webserver: nginx
+cert_manager: installer
+acme_webroot: $EWWR
+cert_file: $ETC/tls/fullchain.pem
+key_file: $ETC/tls/privkey.pem
+EOF
+printf '203.0.113.5\n' > "$ETC/server-address"
+
+ew_run() {
+    PATH="$ewpath:$STUB_PATH:$PATH" \
+    NGINX_SITES_AVAILABLE="$EWSITES" NGINX_SITES_ENABLED="$EWSITES" \
+    V6_HOOK="$SCRATCH/hook" V6_STUBPATH="$ewpath" V6_LIVE="$V6_LIVE" \
+    V6_SETTINGS="$SETTINGS_FILE" V6_TLS="$ETC/tls" V6_SUBS_TLS="$ETC/tls-subs" \
+    V6_SUBS_DOMAIN="$ETC/subscription-domain" V6_SITE="$NGINX/xray-subscriptions" \
+    V6_HY2="$HY2_CONFIG_FILE" V6_HOOK_LOG="$SCRATCH/ew-hook.log" \
+    CERTBOT_FAIL="${CERTBOT_FAIL:-0}" \
+    XRAY_SUBS_CERT_FILE="$ETC/tls-subs/fullchain.pem" \
+    bash "$BIN/xrayctl" setsubdomain subs.example.com 2>&1
+}
+ew_reset() { : > "$CURL_LOG"; : > "$CERTBOT_LOG"; : > "$NGINX_LOG"; : > "$SCRATCH/ew-hook.log"; : > "$SCRATCH/ew-syscall.log"; rm -f "$ETC/subscription-domain" "$ETC/subscription-domain.pending"; }
+ew_assert_no_change_no_certbot() {
+    local tag="$1"
+    assert_eq "$tag: certbot not called" "0" "$(wc -l < "$CERTBOT_LOG" | tr -d ' ')"
+    assert_eq "$tag: no nginx reload" "0" "$(grep -c reload "$NGINX_LOG" 2>/dev/null || true)"
+    assert_eq "$tag: no subscription domain saved" "no" \
+        "$([[ -s "$ETC/subscription-domain" ]] && echo yes || echo no)"
+}
+
+# Scenario A: only server_name/root strings exist (foreign vhost), but there
+# is NO HTTPS listener and NO /sub/ route. Real URL probe MUST fail.
+cat > "$EWSITES/foreign-subs.conf" <<EOF
+server {
+    server_name subs.example.com;
+    root $WEB;
+}
+EOF
+FOREIGN_HASH_BEFORE=$(sha256sum "$EWSITES/foreign-subs.conf" | cut -d' ' -f1)
+printf 'strings-only\n' > "$MODE_FILE"; ew_reset
+out=$(ew_run); rc=$?
+assert_false "A: strings-only config rejected" "$rc"
+assert_contains "A: explains publication requirement" "Публикация подписок не подтверждена" "$out"
+ew_assert_no_change_no_certbot "A"
+assert_eq "A: foreign config unchanged" "$FOREIGN_HASH_BEFORE" \
+    "$(sha256sum "$EWSITES/foreign-subs.conf" | cut -d' ' -f1)"
+
+# Scenario B: HTTPS listener exists, but /sub/TOKEN does not serve the file.
+printf 'no-route\n' > "$MODE_FILE"; ew_reset
+out=$(ew_run); rc=$?
+assert_false "B: broken /sub/ route rejected" "$rc"
+ew_assert_no_change_no_certbot "B"
+assert_contains "B: uses --resolve" '--resolve' "$(grep '/sub/' "$CURL_LOG")"
+
+# Scenario D: TLS certificate does not match the domain.
+printf 'tls-mismatch\n' > "$MODE_FILE"; ew_reset
+out=$(ew_run); rc=$?
+assert_false "D: TLS/domain mismatch rejected" "$rc"
+ew_assert_no_change_no_certbot "D"
+assert_eq "D: probe never used -k" "0" "$(grep -c -- ' -k' "$CURL_LOG" || true)"
+
+# Scenario C: listener + correct route + matching TLS -> PASS.
+printf 'ok\n' > "$MODE_FILE"; ew_reset
+out=$(ew_run); rc=$?
+assert_eq "C: setsubdomain succeeds" "0" "$rc"
+assert_contains "C: certbot called for subscription domain" "-d subs.example.com" "$(cat "$CERTBOT_LOG")"
+assert_eq "C: subscription domain saved" "subs.example.com" "$(cat "$ETC/subscription-domain" 2>/dev/null)"
+assert_eq "C: foreign config unchanged" "$FOREIGN_HASH_BEFORE" \
+    "$(sha256sum "$EWSITES/foreign-subs.conf" | cut -d' ' -f1)"
+assert_eq "C: no nginx reload in existing-webroot" "0" "$(grep -c reload "$NGINX_LOG" 2>/dev/null || true)"
+assert_eq "C: no extra vhost created" "1" "$(find "$EWSITES" -type f | wc -l | tr -d ' ')"
+assert_eq "C: probe file cleaned up" "0" \
+    "$(find "$EWWR" -maxdepth 1 -name 'xray-subs-verify-*' | wc -l | tr -d ' ')"
+# C (v6): stub certbot now executes the REAL deploy-hook. The permanent domain
+# file did not exist before this call, so a "subs" message proves the pending
+# marker was recognised on the very first issuance.
+if [[ -s "$BIN/xrayctl" ]]; then
+    assert_contains "C: real deploy-hook recognised new subs role" "reload nginx: OK" \
+        "$(cat "$SCRATCH/ew-hook.log" 2>/dev/null)"
+    assert_eq "C: one reload in installer mode" "1" \
+        "$(grep -c reload "$SCRATCH/ew-syscall.log" 2>/dev/null || true)"
+else
+    printf '  skip C: deploy-hook assertions — нет python3 для извлечения xrayctl\n'
+fi
+
+# Scenario D-fail (v6): Certbot fails. The previous domain and the whole
+# configuration must stay consistent; no pending marker may be promoted.
+if [[ -s "$BIN/xrayctl" ]]; then
+    printf 'ok\n' > "$MODE_FILE"; ew_reset
+    printf 'old.example.com\n' > "$ETC/subscription-domain"
+    out=$(CERTBOT_FAIL=1 ew_run); rc=$?
+    assert_false "D-fail: setsubdomain fails" "$rc"
+    assert_eq "D-fail: previous domain preserved" "old.example.com" \
+        "$(cat "$ETC/subscription-domain" 2>/dev/null)"
+    assert_eq "D-fail: pending marker removed" "no" \
+        "$([[ -f "$ETC/subscription-domain.pending" ]] && echo yes || echo no)"
+    assert_eq "D-fail: no deploy-hook side effects" "0" \
+        "$(wc -l < "$SCRATCH/ew-hook.log" 2>/dev/null | tr -d ' ')"
+    assert_eq "D-fail: foreign config unchanged" "$FOREIGN_HASH_BEFORE" \
+        "$(sha256sum "$EWSITES/foreign-subs.conf" | cut -d' ' -f1)"
+else
+    printf '  skip D-fail: нет python3 для извлечения xrayctl\n'
+fi
+
+# Scenario G (v7): cert_manager=external must NOT call Certbot and must NOT
+# copy/reload anything. Only the already-served HTTPS URL is validated.
+printf 'ok\n' > "$MODE_FILE"; ew_reset
+sed -i 's/^cert_manager: .*/cert_manager: external/' "$SETTINGS_FILE"
+out=$(ew_run); rc=$?
+assert_eq "G: external mode succeeds" "0" "$rc"
+assert_eq "G: certbot NOT called" "0" "$(wc -l < "$CERTBOT_LOG" | tr -d ' ')"
+assert_eq "G: no hook side effects" "0" "$(wc -l < "$SCRATCH/ew-hook.log" 2>/dev/null | tr -d ' ')"
+assert_eq "G: no service reload" "0" "$(wc -l < "$SCRATCH/ew-syscall.log" 2>/dev/null | tr -d ' ')"
+assert_eq "G: subscription domain saved" "subs.example.com" "$(cat "$ETC/subscription-domain" 2>/dev/null)"
+sed -i 's/^cert_manager: .*/cert_manager: installer/' "$SETTINGS_FILE"
+
+printf '\n========================================\n'
+printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
+[[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"
+rm -rf "$SCRATCH"
+[[ "$FAIL" -eq 0 ]]

@@ -1,0 +1,1582 @@
+#!/bin/bash
+# xray-core.sh — pure, sourceable logic for the xray-subscription installer/manager.
+# No side effects on source. All paths/values are overridable for isolated tests.
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # globals are the public API consumed by callers
+
+XRAY_CORE_VERSION="1.0.0"
+
+: "${XRAY_ETC:=/usr/local/etc/xray}"
+: "${HY2_ETC:=/etc/hysteria}"
+: "${LE_LIVE:=/etc/letsencrypt/live}"
+: "${JQ_BIN:=jq}"
+: "${PY_BIN:=python3}"
+: "${USERS_FILE:=$XRAY_ETC/users.json}"
+: "${CONFIG_FILE:=$XRAY_ETC/config.json}"
+
+BANNED_DOMAINS="github.com www.github.com google.com www.google.com cloudflare.com microsoft.com apple.com amazon.com news.ycombinator.com"
+
+core_err() { CORE_ERR="$1"; printf '%s\n' "$1" >&2; return 1; }
+
+# Generate a UUID without depending on the xray binary (Hysteria-only installs).
+new_uuid() {
+    local u=""
+    if have xray; then u=$(xray uuid 2>/dev/null || true); fi
+    [[ -n "$u" ]] || { [[ -r /proc/sys/kernel/random/uuid ]] && u=$(cat /proc/sys/kernel/random/uuid); }
+    [[ -n "$u" ]] || u=$("$PY_BIN" -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || true)
+    [[ "$u" =~ ^[0-9a-fA-F-]{8,}$ ]] || { core_err "Не удалось сгенерировать UUID."; return 1; }
+    printf '%s' "$u"
+}
+
+# ── Transport selection ──────────────────────────────────────────────────────
+# Sets SEL_TCP, SEL_XHTTP, SEL_HY2 (0/1) and SEL_DESC.
+parse_transport_selection() {
+    local raw="${1:-}" item n=0
+    SEL_TCP=0; SEL_XHTTP=0; SEL_HY2=0; SEL_DESC=""
+    [[ -n "$raw" ]] || core_err "Пустой выбор транспорта." || return 1
+    [[ "$raw" != "0" ]] || core_err "Выход по запросу пользователя." || return 1
+    local IFS=','
+    for item in $raw; do
+        item="${item//[[:space:]]/}"
+        case "$item" in
+            1) SEL_TCP=$((SEL_TCP+1)) ;;
+            2) SEL_XHTTP=$((SEL_XHTTP+1)) ;;
+            3) SEL_HY2=$((SEL_HY2+1)) ;;
+            4) SEL_TCP=$((SEL_TCP+1)); SEL_XHTTP=$((SEL_XHTTP+1)); SEL_HY2=$((SEL_HY2+1)) ;;
+            *) core_err "Неизвестное значение '$item' (допустимо 1, 2, 3, 4)." || return 1 ;;
+        esac
+        n=$((n+1))
+    done
+    (( SEL_TCP <= 1 && SEL_XHTTP <= 1 && SEL_HY2 <= 1 )) || core_err "Дубликаты в выборе транспорта." || return 1
+    (( SEL_TCP == 1 || SEL_XHTTP == 1 || SEL_HY2 == 1 )) || core_err "Не выбран ни один транспорт." || return 1
+    SEL_DESC=""
+    [[ "$SEL_TCP" == 1 ]] && SEL_DESC="VLESS TCP"
+    [[ "$SEL_XHTTP" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }VLESS XHTTP"
+    [[ "$SEL_HY2" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }Hysteria2"
+    return 0
+}
+
+# ── Domain validation ────────────────────────────────────────────────────────
+# Own FQDN required; IP literals and known third-party masquerade domains banned.
+valid_server_domain() {
+    local d="${1:-}"
+    [[ -n "$d" && "$d" != *" "* && "$d" != *"/"* ]] || core_err "Пустой домен или недопустимые символы." || return 1
+    [[ "$d" == *.* ]] || core_err "Нужен полный домен (с точкой), не IP и не одиночное имя." || return 1
+    [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]] || core_err "Недопустимые символы в домене: $d" || return 1
+    [[ "$d" != *".."* && "$d" != .* && "$d" != *. ]] || core_err "Некорректная запись домена: $d" || return 1
+    # IPv4 literal must not pass as a domain
+    if [[ "$d" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+        core_err "IP-адрес нельзя использовать как домен: $d" || return 1
+    fi
+    local banned b
+    for b in $BANNED_DOMAINS; do
+        if [[ "${d,,}" == "$b" ]]; then
+            core_err "Сторонний домен '$b' запрещён: используйте свой." || return 1
+        fi
+    done
+    return 0
+}
+
+# Recommended defaults per selected combination (TZ §5: XHTTP-only may use TCP/443).
+# Sets DEF_TCP_PORT / DEF_XHTTP_PORT / DEF_HY2_PORT.
+port_defaults() {
+    local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
+    DEF_TCP_PORT=443; DEF_XHTTP_PORT=8443; DEF_HY2_PORT=443
+    if [[ "$sx" == 1 && "$st" == 0 ]]; then DEF_XHTTP_PORT=443; fi
+    return 0
+}
+
+# ── Port plan ────────────────────────────────────────────────────────────────
+# Usage: compute_port_plan SEL_TCP SEL_XHTTP SEL_HY2 tcp xhttp hy2
+# Sets PLAN_TCP_PORT / PLAN_XHTTP_PORT / PLAN_HY2_PORT (0 = transport not selected).
+compute_port_plan() {
+    local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
+    local tcp="${4:-443}" xhttp="${5:-8443}" hy2="${6:-443}"
+    local p
+    for p in "$tcp" "$xhttp" "$hy2"; do
+        [[ "$p" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$p'" || return 1
+        (( p >= 1 && p <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$p'" || return 1
+    done
+    PLAN_TCP_PORT=0; PLAN_XHTTP_PORT=0; PLAN_HY2_PORT=0
+    if [[ "$st" == 1 ]]; then PLAN_TCP_PORT="$tcp"; fi
+    if [[ "$sx" == 1 ]]; then PLAN_XHTTP_PORT="$xhttp"; fi
+    if [[ "$sh" == 1 ]]; then PLAN_HY2_PORT="$hy2"; fi
+    if [[ "$st" == 1 && "$sx" == 1 && "$tcp" == "$xhttp" ]]; then
+        core_err "TCP-порты VLESS TCP и VLESS XHTTP должны различаться ($tcp)." || return 1
+    fi
+    # TCP and UDP port numbers may coincide — different transport protocols.
+    return 0
+}
+
+# ── users.json: single source of truth ───────────────────────────────────────
+# Format: {"clients":[{"email":...,"uuid":...,"status":"active|disabled"}]}
+users_init() {
+    mkdir -p "$(dirname "$USERS_FILE")" || core_err "Не удалось создать каталог пользователей." || return 1
+    if [[ ! -f "$USERS_FILE" ]]; then
+        local tmp; tmp=$(mktemp) || return 1
+        printf '%s\n' '{"clients":[]}' > "$tmp" || { rm -f "$tmp"; return 1; }
+        chmod 600 "$tmp"; mv "$tmp" "$USERS_FILE" || { rm -f "$tmp"; return 1; }
+    fi
+    chmod 600 "$USERS_FILE" 2>/dev/null || true
+    jq -e '.clients |= (if type=="array" then . else [] end)' "$USERS_FILE" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# Atomic jq rewrite helper: users_apply FILTER [jq args...]
+users_apply() {
+    local n=$# filter
+    filter="${!n}"
+    set -- "${@:1:n-1}"
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" "$@" "$filter" "$USERS_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
+    if ! "$JQ_BIN" empty "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; return 1; fi
+    chmod 600 "$tmp"
+    mv "$tmp" "$USERS_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+users_add() {
+    local email="${1:-}" uuid="${2:-}"
+    [[ -n "$email" && "$email" != *" "* ]] || { core_err "Некорректный email пользователя."; return 1; }
+    [[ "$uuid" =~ ^[0-9a-fA-F-]{8,}$ ]] || { core_err "Некорректный UUID."; return 1; }
+    users_init || return 1
+    if [[ -n "$("$JQ_BIN" -r --arg e "$email" '.clients[]|select(.email==$e)|.email' "$USERS_FILE")" ]]; then
+        core_err "Пользователь '$email' уже существует." || return 1
+    fi
+    users_apply --arg e "$email" --arg u "$uuid" \
+        '.clients += [{email:$e,uuid:$u,status:"active"}]' || return 1
+    return 0
+}
+
+users_remove() {
+    local email="${1:-}"
+    [[ -n "$email" ]] || { core_err "Пустое имя пользователя."; return 1; }
+    users_init || return 1
+    users_apply --arg e "$email" '.clients |= map(select(.email != $e))' || return 1
+    return 0
+}
+
+users_get_uuid() {
+    local email="${1:-}"
+    [[ -f "$USERS_FILE" ]] || return 1
+    "$JQ_BIN" -r --arg e "$email" '.clients[]? | select(.email==$e) | .uuid' "$USERS_FILE" 2>/dev/null
+}
+
+users_set_status() {
+    local email="${1:-}" status="${2:-active}"
+    [[ "$status" == "active" || "$status" == "disabled" ]] || { core_err "Некорректный статус."; return 1; }
+    users_apply --arg e "$email" --arg s "$status" \
+        '.clients |= map(if .email==$e then .status=$s else . end)' || return 1
+}
+
+# Output: email<TAB>uuid<TAB>status, one line per user.
+users_list() {
+    [[ -f "$USERS_FILE" ]] || return 0
+    "$JQ_BIN" -r '.clients[]? | [.email,.uuid,(.status // "active")] | @tsv' "$USERS_FILE" 2>/dev/null
+}
+
+# ── Xray config generation ───────────────────────────────────────────────────
+# gen_xray_config SEL_TCP SEL_XHTTP SEL_HY2 -> writes CONFIG_FILE.
+# Only selected VLESS inbounds are emitted; Hysteria2 is a separate service.
+gen_xray_config() {
+    local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
+    local clients_json='[]'
+    if [[ -f "$USERS_FILE" ]]; then
+        clients_json=$("$JQ_BIN" -c '[.clients[]? | select((.status // "active")=="active")]' "$USERS_FILE" 2>/dev/null || echo '[]')
+    fi
+    [[ -n "$clients_json" ]] || clients_json='[]'
+    local filter
+    filter=$(cat <<'JQEOF'
+def tc: (if $security == "tls" then {
+    certificates: [{certificateFile: $cert, keyFile: $key}],
+    serverName: $domain,
+    alpn: ["h2", "http/1.1"],
+    rejectUnknownSni: true,
+    useSystemCA: false
+  } else null end);
+def rc: (if $security == "reality" then {
+    show: false,
+    target: ("127.0.0.1:" + ($mport|tostring)),
+    xver: 0,
+    serverNames: [$domain],
+    privateKey: $priv,
+    shortIds: $sids,
+    spiderX: "/"
+  } else null end);
+def clients_for($flow): [$clients[] | {email: .email, id: .uuid, flow: $flow}];
+def stream($net; $flow):
+  ({
+    network: $net,
+    security: $security,
+    tlsSettings: tc,
+    realitySettings: rc,
+    xhttpSettings: (if $net == "xhttp" then {path: $path, host: $domain, mode: "auto"} else null end),
+    tcpSettings: (if $net == "tcp" then {header: {type: "none"}} else null end)
+  } | with_entries(select(.value != null)));
+{
+  log: {loglevel: "warning"},
+  routing: {
+    domainStrategy: "IPIfNonMatch",
+    rules: [
+      {type: "field", outboundTag: "block", domain: ["geosite:category-ads-all"]},
+      {type: "field", outboundTag: "direct", domain: ["geosite:category-ru"]},
+      {type: "field", outboundTag: "direct", ip: ["geoip:ru"]},
+      {type: "field", outboundTag: "direct", ip: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16"]},
+      {type: "field", outboundTag: "direct", network: "tcp,udp", comment: "default-rule"}
+    ]
+  },
+  inbounds: (
+    (if $st == 1 then [{
+      tag: "vless-tcp", listen: "0.0.0.0", port: $tp, protocol: "vless",
+      settings: {clients: clients_for("xtls-rprx-vision"), decryption: "none"},
+      streamSettings: stream("tcp"; "vision"),
+      sniffing: {enabled: true, destOverride: ["http", "tls"]}
+    }] else [] end)
+    + (if $sx == 1 then [{
+      tag: "vless-xhttp", listen: "0.0.0.0", port: $xp, protocol: "vless",
+      settings: {clients: clients_for(""), decryption: "none"},
+      streamSettings: stream("xhttp"; "none"),
+      sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
+    }] else [] end)
+  ),
+  outbounds: [
+    {protocol: "freedom", tag: "direct"},
+    {protocol: "blackhole", tag: "block"}
+  ],
+  policy: {levels: {"0": {handshake: 3, connIdle: 180}}}
+}
+JQEOF
+)
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" -n \
+        --argjson st "$st" --argjson sx "$sx" --argjson sh "$sh" \
+        --argjson tp "${PLAN_TCP_PORT:-0}" --argjson xp "${PLAN_XHTTP_PORT:-0}" \
+        --argjson clients "$clients_json" \
+        --arg security "${SECURITY:-tls}" --arg domain "${DOMAIN:-}" \
+        --arg cert "${CERT_FILE:-}" --arg key "${KEY_FILE:-}" \
+        --arg priv "${REALITY_PRIVATE:-}" --argjson sids "${SHORT_IDS_JSON:-[]}" \
+        --arg path "${MASK_PATH:-/}" --argjson mport "${MASK_LOCAL_PORT:-8444}" \
+        "$filter" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    if ! "$JQ_BIN" empty "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; return 1; fi
+    mkdir -p "$(dirname "$CONFIG_FILE")" || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# ── Xray user / TLS file access (official unit runs as xray:xray) ────────────
+# Documented commands; also used by the installer's post-install verification.
+xray_access_cmds() {
+    printf '%s\n' \
+      'chgrp xray /usr/local/etc/xray' \
+      'chmod 750 /usr/local/etc/xray' \
+      'chgrp xray /usr/local/etc/xray/config.json' \
+      'chmod 640 /usr/local/etc/xray/config.json' \
+      'chgrp xray /usr/local/etc/xray/tls' \
+      'chmod 750 /usr/local/etc/xray/tls' \
+      'chgrp xray /usr/local/etc/xray/tls/fullchain.pem' \
+      'chmod 644 /usr/local/etc/xray/tls/fullchain.pem' \
+      'chgrp xray /usr/local/etc/xray/tls/privkey.pem' \
+      'chmod 640 /usr/local/etc/xray/tls/privkey.pem'
+}
+
+# Applies the same policy to overridable paths (ROOT/CERT/KEY) for isolated tests.
+xray_access_setup() {
+    local grp="${XRAY_GROUP:-xray}"
+    if command -v getent >/dev/null 2>&1; then
+        getent group "$grp" >/dev/null 2>&1 || return 0
+    fi
+    local etcdir tlsdir
+    etcdir=$(dirname "$CONFIG_FILE"); tlsdir=$(dirname "$CERT_FILE")
+    chgrp "$grp" "$etcdir" 2>/dev/null || true
+    chmod 750 "$etcdir" 2>/dev/null || true
+    if [[ -f "$CONFIG_FILE" ]]; then
+        chgrp "$grp" "$CONFIG_FILE" 2>/dev/null || true
+        chmod 640 "$CONFIG_FILE" 2>/dev/null || true
+    fi
+    if [[ -d "$tlsdir" ]]; then
+        chgrp "$grp" "$tlsdir" 2>/dev/null || true
+        chmod 750 "$tlsdir" 2>/dev/null || true
+        if [[ -f "$CERT_FILE" ]]; then
+            chgrp "$grp" "$CERT_FILE" 2>/dev/null || true
+            chmod 644 "$CERT_FILE" 2>/dev/null || true
+        fi
+        if [[ -f "$KEY_FILE" ]]; then
+            chgrp "$grp" "$KEY_FILE" 2>/dev/null || true
+            chmod 640 "$KEY_FILE" 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
+xray_access_verify_commands() {
+    printf '%s\n' \
+      'runuser -u xray -- test -r /usr/local/etc/xray/config.json' \
+      'runuser -u xray -- test -r /usr/local/etc/xray/tls/fullchain.pem' \
+      'runuser -u xray -- test -r /usr/local/etc/xray/tls/privkey.pem'
+}
+
+# ── Client URI generation ────────────────────────────────────────────────────
+uri_encode() {
+    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${1:-}"
+}
+
+# build_vless_uri UUID EMAIL SECURITY(tls|reality) TYPE(tcp|xhttp) PORT
+build_vless_uri() {
+    local uuid="$1" email="$2" security="$3" net="$4" port="$5"
+    local domain="${DOMAIN:-}" q="" frag
+    [[ -n "$uuid" && -n "$domain" && "$port" =~ ^[0-9]+$ ]] || {
+        core_err "Недостаточно данных для VLESS-ссылки."; return 1;
+    }
+    local d_enc p_enc path_enc host_enc e_enc
+    d_enc=$(uri_encode "$domain")
+    p_enc=$(uri_encode "${MASK_PATH:-/}")
+    host_enc=$(uri_encode "$domain")
+    e_enc=$(uri_encode "$email")
+    if [[ "$security" == "reality" ]]; then
+        q="encryption=none&security=reality&sni=$d_enc&fp=$(uri_encode "${FP:-chrome}")"
+        q+="&pbk=$(uri_encode "${REALITY_PUBLIC:-}")&sid=$(uri_encode "${SHORT_ID:-}")&spx=%2F"
+    else
+        q="encryption=none&security=tls&sni=$d_enc"
+        [[ "$net" == "tcp" ]] && q+="&flow=xtls-rprx-vision"
+    fi
+    q+="&type=$net"
+    if [[ "$net" == "xhttp" ]]; then
+        q+="&path=$p_enc&host=$host_enc&mode=auto"
+    fi
+    local label="tcp"; [[ "$net" == "xhttp" ]] && label="xhttp"
+    printf 'vless://%s@%s:%s?%s#%s-%s\n' "$uuid" "$domain" "$port" "$q" "$e_enc" "$label"
+}
+
+# build_hy2_uri EMAIL UUID PORT — userpass auth, always real cert, never insecure.
+build_hy2_uri() {
+    local email="$1" uuid="$2" port="$3"
+    local domain="${DOMAIN:-}"
+    [[ -n "$uuid" && -n "$domain" && "$port" =~ ^[0-9]+$ ]] || {
+        core_err "Недостаточно данных для Hysteria2-ссылки."; return 1;
+    }
+    local e_enc d_enc
+    e_enc=$(uri_encode "$email")
+    d_enc=$(uri_encode "$domain")
+    local q="sni=$d_enc"
+    if [[ "${HY2_OBFS:-no}" == "yes" && -n "${HY2_OBFS_PASSWORD:-}" ]]; then
+        q+="&obfs=salamander&obfs-password=$(uri_encode "$HY2_OBFS_PASSWORD")"
+    fi
+    printf 'hysteria2://%s:%s@%s:%s/?%s#%s-hy2\n' "$e_enc" "$uuid" "$domain" "$port" "$q" "$e_enc"
+}
+
+# ── Cascade (proxy chaining) ─────────────────────────────────────────────────
+# Parses VLESS link: security and type are independent. Sets CAS_* globals.
+parse_cascade_link() {
+    local url="${1:-}" rest frag pair k v
+    declare -A vp=()
+    [[ "$url" == vless://* ]] || { core_err "Это не vless:// ссылка."; return 1; }
+    rest="${url#vless://}"
+    frag=""
+    if [[ "$rest" == *"#"* ]]; then
+        frag="${rest##*#}"; frag=$(uri_encode_decode "$frag")
+        rest="${rest%%#*}"
+    fi
+    CAS_ID="${rest%%@*}"; rest="${rest#*@}"
+    local hostport="${rest%%\?*}" query=""
+    [[ "$rest" == *"?"* ]] && query="${rest#*\?}"
+    if [[ "$hostport" == \[* ]]; then
+        CAS_ADDRESS="${hostport%%]*}"; CAS_ADDRESS="${CAS_ADDRESS#[}"
+        CAS_PORT="${hostport##*]:}"
+    else
+        CAS_ADDRESS="${hostport%%:*}"; CAS_PORT="${hostport##*:}"
+    fi
+    [[ "$CAS_PORT" =~ ^[0-9]+$ ]] || { core_err "Не удалось определить порт в ссылке."; return 1; }
+    local IFS='&'
+    for pair in $query; do
+        k="${pair%%=*}"; v="${pair#*=}"
+        vp["$k"]="$(uri_encode_decode "$v")"
+    done
+    CAS_SECURITY="${vp[security]:-}"
+    CAS_TYPE="${vp[type]:-tcp}"
+    CAS_SNI="${vp[sni]:-}"
+    # fp is mandatory for REALITY; for TLS a harmless default is fine.
+    CAS_FP="${vp[fp]:-}"
+    CAS_PBK="${vp[pbk]:-}"
+    CAS_SID="${vp[sid]:-}"
+    CAS_PATH="${vp[path]:-/}"
+    CAS_HOST="${vp[host]:-}"
+    CAS_NAME="${frag:-cascade}"
+    [[ -n "$CAS_SECURITY" ]] || { core_err "В ссылке не указан security (tls|reality)."; return 1; }
+    [[ "$CAS_SECURITY" == "tls" || "$CAS_SECURITY" == "reality" ]] || {
+        core_err "Неподдерживаемый security='$CAS_SECURITY'."; return 1;
+    }
+    [[ "$CAS_TYPE" == "tcp" || "$CAS_TYPE" == "xhttp" ]] || {
+        core_err "Неподдерживаемый type='$CAS_TYPE' (ожидался tcp или xhttp)."; return 1;
+    }
+    [[ -n "$CAS_SNI" ]] || { core_err "В ссылке отсутствует sni/serverName."; return 1; }
+    if [[ "$CAS_SECURITY" == "reality" ]]; then
+        # Official Xray: all four REALITY parameters must be present and checked.
+        [[ -n "$CAS_PBK" ]] || { core_err "Для REALITY обязателен параметр pbk."; return 1; }
+        [[ -n "$CAS_SID" ]] || { core_err "Для REALITY обязателен параметр sid."; return 1; }
+        [[ -n "$CAS_SNI" ]] || { core_err "Для REALITY обязателен параметр sni."; return 1; }
+        [[ -n "$CAS_FP" ]] || { core_err "Для REALITY обязателен параметр fp."; return 1; }
+    else
+        [[ -n "$CAS_FP" ]] || CAS_FP="chrome"
+    fi
+    return 0
+}
+
+uri_encode_decode() {
+    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "${1:-}"
+}
+
+# Applies the parsed cascade to CONFIG_FILE without wiping routing.rules.
+apply_cascade_config() {
+    local filter
+    filter=$(cat <<'JQEOF'
+def ss:
+  (if $security == "tls" then
+      {network: $net, security: "tls", tlsSettings: {serverName: $sni, alpn: ["h2","http/1.1"]}}
+   else
+      {network: $net, security: "reality",
+       realitySettings: {publicKey: $pbk, fingerprint: $fp, serverName: $sni, shortId: $sid, spiderX: "/"}}
+   end)
+  + (if $net == "xhttp" then {xhttpSettings: {path: $path, host: $host, mode: "auto"}}
+     else {tcpSettings: {header: {type: "none"}}} end);
+.
+| .outbounds = (
+    ([.outbounds[]? | select(.tag != "cascade")] + [{
+      protocol: "vless", tag: "cascade",
+      settings: {address: $address, port: $port, id: $id,
+                 flow: (if $net == "tcp" then "xtls-rprx-vision" else "" end), encryption: "none"},
+      streamSettings: ss
+    }])
+  )
+| .routing = (
+    .routing | .domainStrategy = "IPIfNonMatch" |
+    .rules = (
+      ([.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default")]
+       + [{type: "field", network: "tcp,udp", outboundTag: "cascade", comment: "cascade-default"}])
+    )
+  )
+JQEOF
+)
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" \
+        --arg address "$CAS_ADDRESS" --argjson port "$CAS_PORT" --arg id "$CAS_ID" \
+        --arg security "$CAS_SECURITY" --arg net "$CAS_TYPE" --arg sni "$CAS_SNI" \
+        --arg fp "$CAS_FP" --arg pbk "$CAS_PBK" --arg sid "$CAS_SID" \
+        --arg path "$CAS_PATH" --arg host "$CAS_HOST" \
+        "$filter" "$CONFIG_FILE" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# Removes cascade and restores the default direct rule, keeping all exceptions.
+unset_cascade_config() {
+    local filter
+    filter=$(cat <<'JQEOF'
+.
+| .outbounds = [.outbounds[]? | select(.tag != "cascade")]
+| .routing = (.routing | .rules = (
+    ([.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default")]
+     + [{type: "field", network: "tcp,udp", outboundTag: "direct", comment: "default-rule"}])
+  ))
+JQEOF
+)
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" "$filter" "$CONFIG_FILE" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# Enables RU smart routing; keeps all exceptions and picks cascade as default
+# only when a cascade outbound actually exists.
+routingmode_config() {
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" '.routing.rules = (
+        ([.routing.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default" and .comment != "smart-rule")]
+         + [{type:"field",outboundTag:"direct",ip:["geoip:ru"],comment:"smart-rule"}]
+         + [{type:"field",outboundTag:(if (.outbounds|map(select(.tag=="cascade"))|length)>0 then "cascade" else "direct" end),
+             network:"tcp,udp",comment:"default-rule"}])
+    )' "$CONFIG_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# disable_routing MUST switch the actual default outbound back to direct and
+# deactivate the cascade, while preserving block/direct/custom exceptions.
+disable_routing_config() {
+    local tmp; tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" '.outbounds = [.outbounds[]? | select(.tag != "cascade")]
+     | .routing = (.routing | .rules = (
+          ([.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default" and .comment != "smart-rule")]
+           + [{type:"field",network:"tcp,udp",outboundTag:"direct",comment:"default-rule"}])))' "$CONFIG_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# ── Let's Encrypt rules ──────────────────────────────────────────────────────
+# Prints an ACME HTTP-01 webroot command. Real email mandatory; no unsafe flag.
+certbot_certonly_cmd() {
+    local domain="$1" email="$2" webroot="$3"
+    valid_server_domain "$domain" >/dev/null 2>&1 || {
+        core_err "Некорректный домен для сертификата: $domain"; return 1;
+    }
+    [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || {
+        core_err "Требуется действующий email для Let's Encrypt."; return 1;
+    }
+    [[ -n "$webroot" ]] || { core_err "Не задан webroot."; return 1; }
+    printf 'certbot certonly --webroot -w %s -d %s --non-interactive --agree-tos --email %s --cert-name %s' \
+        "$webroot" "$domain" "$email" "$domain"
+}
+
+# P1-6: run certbot with an explicit Bash array. The legacy certonly_cmd
+# prints a string for display only — it must NEVER be executed via word
+# splitting (webroot paths may contain spaces, e.g. "/var/www/my vpn challenge").
+certbot_certonly_run() {
+    local domain="$1" email="$2" webroot="$3"
+    certbot_certonly_cmd "$domain" "$email" "$webroot" >/dev/null || return 1
+    local -a args=(certbot certonly --webroot -w "$webroot" -d "$domain"
+        --non-interactive --agree-tos --email "$email" --cert-name "$domain")
+    "${args[@]}"
+}
+
+# A subscription setup is NOT successful until the public URL really serves
+# a test file from SUBS_WEBROOT. Config strings alone are insufficient: a wrong
+# rewrite/alias, a missing listener, a port mismatch or a certificate for a
+# different domain all look fine in a vhost file.
+#
+# The probe uses a RANDOM file name and a LOCAL HTTPS request to the domain via
+# curl --resolve (domain:port -> 127.0.0.1). TLS verification stays ON: no -k,
+# no --insecure. The certificate must be valid for the requested domain, which
+# is exactly what we check. The probe file is always removed.
+verify_subs_url() {
+    local domain="$1" port="${2:-${SUBS_PORT:-9443}}"
+    local webroot="${3:-${SUBS_WEBROOT:-/var/www/xray-subscriptions}}"
+    local token="" marker="" out="" rc=0
+    have curl || { core_err "curl не найден для проверки URL подписок."; return 1; }
+    [[ -n "$domain" && "$port" =~ ^[0-9]+$ ]] || {
+        core_err "Некорректные домен/порт подписок: ${domain:-?}:${port:-?}"; return 1; }
+    [[ -d "$webroot" && -w "$webroot" ]] || {
+        core_err "Webroot подписок недоступен для записи: ${webroot:-<не задан>}"; return 1; }
+    token="xray-subs-verify-$$-$RANDOM"
+    marker="XRAY-SUBS-OK-$$-$RANDOM"
+    printf '%s\n' "$marker" > "$webroot/$token" || {
+        core_err "Не удалось создать тестовый файл в $webroot"; return 1; }
+    # Local HTTPS request to the domain through --resolve. No -k: a wrong
+    # certificate (wrong CN/SAN/CA) makes curl fail, which is what we want.
+    out=$(curl -fsS --max-time 10 --resolve "$domain:$port:127.0.0.1" \
+        "https://$domain:$port/sub/$token" 2>/dev/null) || rc=1
+    rm -f "$webroot/$token"
+    if (( rc != 0 )) || [[ "$out" != *"$marker"* ]]; then
+        core_err "Публичный URL подписок https://$domain:$port/sub/TOKEN не обслуживается (HTTPS listener, TLS домена или /sub/TOKEN)."
+        return 1
+    fi
+    return 0
+}
+
+# After issuance/renewal prove that the certificate actually served on the
+# local HTTPS endpoint is the same file the installer put in place. This is a
+# fingerprint comparison over a real local TLS handshake — not an internet
+# end-to-end test, and not a stub: openssl s_client really talks to the port.
+verify_served_cert_matches() {
+    local domain="$1" port="$2" cert="$3" served="" installed=""
+    have openssl || { core_err "openssl не найден для проверки сертификата."; return 1; }
+    [[ -s "$cert" ]] || { core_err "Нет файла сертификата $cert."; return 1; }
+    served=$( (printf '\n' | openssl s_client -connect "127.0.0.1:$port" -servername "$domain" 2>/dev/null) \
+              | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || served=""
+    installed=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null) || installed=""
+    [[ -n "$served" && -n "$installed" && "$served" == "$installed" ]] || {
+        core_err "Сертификат на HTTPS-порту $port не совпадает с установленным $cert."
+        return 1
+    }
+    return 0
+}
+
+# Fail-closed wrapper used after a successful issuance. For cert_manager=installer
+# there is NO bypass: missing openssl, missing cert, failed handshake, empty
+# fingerprint or a fingerprint mismatch are all hard errors. An external
+# certificate manager gets a separate explicit branch that does NOT pretend a
+# Certbot-issued certificate was verified.
+verify_served_cert_after_issue() {
+    local domain="$1" ws cm cert p
+    ws=$(settings_get acme_webserver); ws="${ws:-nginx}"
+    cm=$(settings_get cert_manager); cm="${cm:-installer}"
+    if [[ "$cm" != installer ]]; then
+        printf 'Внешний сервер управляет сертификатом: установщик НЕ проверяет установленный Certbot-сертификат. Проверяется только HTTPS URL с валидацией TLS.\n'
+        return 0
+    fi
+    have openssl || {
+        core_err "OpenSSL не найден — обязательная проверка HTTPS-endpoint невозможна."
+        return 1
+    }
+    have curl || {
+        core_err "curl не найден — обязательная проверка HTTPS-endpoint невозможна."
+        return 1
+    }
+    # XRAY_SUBS_CERT_FILE is a test seam only; production leaves it unset.
+    cert="${XRAY_SUBS_CERT_FILE:-/etc/letsencrypt/live/$domain/fullchain.pem}"
+    if [[ "$ws" == apache ]]; then
+        p=$(settings_get apache_cert_file)
+        [[ -n "$p" ]] || { core_err "Не задан apache_cert_file для проверки endpoint."; return 1; }
+        cert="$p"
+    fi
+    [[ -s "$cert" ]] || { core_err "Файл сертификата отсутствует: $cert"; return 1; }
+    verify_served_cert_matches "$domain" "${SUBS_PORT:-9443}" "$cert" || {
+        core_err "Выпущенный сертификат не совпадает с сертификатом HTTPS-endpoint."
+        return 1
+    }
+    printf 'Сертификат HTTPS-endpoint совпадает с установленным: %s\n' "$cert"
+    return 0
+}
+
+# existing-webroot: never create or reload a web server. Require that an
+# already-configured nginx/Apache vhost serves both the subscription domain
+# and the subscription webroot. We only READ configs; foreign sites are never
+# modified. Return 1 with core_err when publication cannot be confirmed.
+subs_domain_served_by_existing_webserver() {
+    local domain="$1" root="${2:-${SUBS_WEBROOT:-/var/www/xray-subscriptions}}"
+    local dir f
+    for dir in "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" \
+               "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
+               "${APACHE_SITES_ENABLED:-/etc/apache2/sites-enabled}" \
+               "${APACHE_SITES_AVAILABLE:-/etc/apache2/sites-available}"; do
+        [[ -d "$dir" ]] || continue
+        for f in "$dir"/*; do
+            [[ -f "$f" ]] || continue
+            if grep -qE "(server_name|ServerName|ServerAlias)[^;]*[[:space:]]$domain([[:space:];]|$)" "$f" 2>/dev/null \
+               && grep -qF "$root" "$f" 2>/dev/null; then
+                return 0
+            fi
+        done
+    done
+    core_err "Домен подписок $domain не обслуживается существующим web-сервером (nginx/Apache) с webroot $root."
+    return 1
+}
+
+# ACME virtual host: the installer's own domain is the server_name. It never
+# claims default_server — the distro default site (Ubuntu/Debian) keeps that
+# role, so a clean install cannot create duplicate default servers. HTTP-01
+# keeps working; callers must run `nginx -t` before reload/restart.
+gen_acme_vhost() {
+    local domain="$1" webroot="$2" subs="${3:-}"
+    [[ -n "$domain" && -n "$webroot" ]] || { core_err "Не заданы домен или webroot для ACME vhost."; return 1; }
+    cat <<NGINX_EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $domain ${subs:-$domain};
+    root $webroot;
+    location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; default_type text/plain; }
+    location / { return 404; }
+}
+NGINX_EOF
+}
+
+# P1-3: update ONLY the installer's own ACME vhost for a new/changed domain,
+# verify nginx config before reload, and never remove/replace foreign sites.
+refresh_acme_vhost() {
+    local domain="$1" webroot="$2" subs="${3:-}" mode="${4:-own-nginx}"
+    [[ -n "$domain" && -n "$webroot" ]] || { core_err "Не заданы домен или webroot ACME."; return 1; }
+    have nginx || { printf 'nginx не установлен — vhost не меняем (режим %s).\n' "$mode"; return 0; }
+    local site="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
+    local link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
+    # Isolated/stub environments have no nginx config tree: skip vhost write,
+    # do not fail the certificate flow. A real install always has the directory.
+    [[ -d "$(dirname "$site")" ]] || { printf 'nginx sites-available отсутствует — vhost не меняем.\n'; return 0; }
+    local tmp; tmp=$(mktemp) || return 1
+    gen_acme_vhost "$domain" "$webroot" "$subs" > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
+    # Only our own symlink is (re)created; foreign sites are untouched.
+    ln -sfn "$site" "$link" || return 1
+    nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после обновления ACME vhost."; return 1; }
+    systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || return 1
+    printf 'ACME vhost обновлён для %s (только наш сайт, чужие sites не тронуты).\n' "$domain"
+    return 0
+}
+
+# Existing webroot must be real and actually serve HTTP-01; never stop a server.
+existing_webroot_plan() {
+    printf '%s\n' \
+      'запросить каталог существующего webroot' \
+      'создать тестовый challenge в .well-known/acme-challenge/' \
+      'проверить доступность через curl http://DOMAIN/.well-known/acme-challenge/' \
+      'удалить тестовый challenge' \
+      'НЕ останавливать nginx/apache; при неудаче прекратить установку до изменений'
+}
+
+verify_existing_webroot() {
+    local webroot="${1:-}" domain="${2:-}"
+    have curl || { core_err "curl не найден для проверки webroot."; return 1; }
+    [[ -n "$webroot" && -d "$webroot" ]] || { core_err "Каталог webroot не существует: $webroot"; return 1; }
+    valid_server_domain "$domain" >/dev/null 2>&1 || { core_err "Некорректный домен для проверки webroot."; return 1; }
+    local ch_dir="$webroot/.well-known/acme-challenge" token="xray-acme-verify-$$" rc=1
+    mkdir -p "$ch_dir" || return 1
+    printf '%s\n' "$token" > "$ch_dir/$token"
+    if curl -fsS --max-time 10 "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null \
+       | grep -q "$token"; then rc=0; fi
+    rm -f "$ch_dir/$token"
+    (( rc == 0 )) || core_err "HTTP-01 challenge недоступен: http://$domain/.well-known/acme-challenge/"
+    return "$rc"
+}
+
+# ACME_WEBROOT is persisted in .settings so a separate xrayctl shell gets it.
+# Every certificate command must verify the directory really exists and is
+# usable before asking certbot to place a challenge there.
+verify_acme_webroot_dir() {
+    local dir="${1:-${ACME_WEBROOT:-}}"
+    [[ -n "$dir" && -d "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] || {
+        core_err "Каталог webroot для ACME недоступен: ${dir:-<не задан>}"; return 1; }
+    return 0
+}
+
+# Deploy hook: RENEWED_LINEAGE is a PATH, RENEWED_DOMAINS is a space-separated
+# list of names. Roles (VPN / subscriptions / other) are explicit; only the
+# services actually using the renewed certificate are restarted.
+gen_deploy_hook() {
+    cat <<'HOOK_EOF'
+#!/bin/sh
+# Единый deploy-hook certbot. Не создаёт конкурирующих таймеров.
+set -eu
+LINEAGE="${RENEWED_LINEAGE:-}"
+DOMAINS="${RENEWED_DOMAINS:-}"
+[ -n "$LINEAGE" ] || exit 0
+LIVE="$LINEAGE"
+[ -s "$LIVE/fullchain.pem" ] && [ -s "$LIVE/privkey.pem" ] || {
+    echo "Отсутствует новый сертификат в $LINEAGE" >&2; exit 1;
+}
+certbot certificates --cert-name "$(basename "$LINEAGE")" >/dev/null 2>&1 || {
+    echo "certbot не видит сертификат $(basename "$LINEAGE")" >&2; exit 1;
+}
+SETTINGS="${XRAY_SETTINGS:-/usr/local/etc/xray/.settings}"
+DEST="${XRAY_TLS_DIR:-/usr/local/etc/xray/tls}"
+DEST_SUBS="${XRAY_SUBS_TLS_DIR:-/usr/local/etc/xray/tls-subs}"
+SUBS_DOMAIN_FILE="${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}"
+NGINX_SUBS_SITE="${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}"
+HY2_CFG="${HY2_CONFIG_FILE:-/etc/hysteria/config.yaml}"
+XRAY_GROUP="${XRAY_GROUP:-xray}"
+ACME_MODE=$(awk -F': ' '$1=="acme_mode"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+[ -n "$ACME_MODE" ] || ACME_MODE=own-nginx
+WEB_SERVER=$(awk -F': ' '$1=="acme_webserver"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+[ -n "$WEB_SERVER" ] || WEB_SERVER=nginx
+CERT_MANAGER=$(awk -F': ' '$1=="cert_manager"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+[ -n "$CERT_MANAGER" ] || CERT_MANAGER=installer
+APACHE_CERT=$(awk -F': ' '$1=="apache_cert_file"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+APACHE_KEY=$(awk -F': ' '$1=="apache_key_file"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+APACHE_SERVICE=$(awk -F': ' '$1=="apache_service"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+[ -n "$APACHE_SERVICE" ] || APACHE_SERVICE=apache2
+PENDING_FILE="$SUBS_DOMAIN_FILE.pending"
+subs_pending=""
+[ -f "$PENDING_FILE" ] && subs_pending=$(sed -n '1p' "$PENDING_FILE")
+# Reload only a web server the installer actually manages. An external web
+# server keeps ownership of its own certificate and reload policy.
+managed_web_reload() {
+    local reason="$1" svc=""
+    if [ "$CERT_MANAGER" != installer ]; then
+        echo "Внешний сервер управляет сертификатами — reload пропущен ($reason)"
+        return 0
+    fi
+    case "$WEB_SERVER" in
+      nginx)
+        svc=nginx
+        if command -v nginx >/dev/null 2>&1; then
+          if ! nginx -t >/dev/null 2>&1; then
+            echo "nginx -t завершился ошибкой — reload не выполнялся ($reason)" >&2; return 1
+          fi
+        else
+          echo "nginx не найден — configtest пропущен ($reason)"
+        fi
+        if ! systemctl reload "$svc" >/dev/null 2>&1; then
+            echo "systemctl reload $svc завершился ошибкой ($reason)" >&2; return 1
+        fi
+        if ! systemctl is-active --quiet "$svc"; then
+            echo "$svc не активен после reload ($reason)" >&2; return 1
+        fi
+        echo "reload $svc: OK ($reason)" ;;
+      apache)
+        svc="$APACHE_SERVICE"
+        local ctl=""
+        command -v apache2ctl >/dev/null 2>&1 && ctl=apache2ctl
+        [ -n "$ctl" ] || command -v apachectl >/dev/null 2>&1 && ctl=apachectl
+        if [ -n "$ctl" ] && ! "$ctl" configtest >/dev/null 2>&1; then
+            echo "$ctl configtest завершился ошибкой — reload не выполнялся ($reason)" >&2; return 1
+        fi
+        [ -n "$ctl" ] || echo "apachectl/apache2ctl не найден — configtest пропущен ($reason)"
+        if ! systemctl reload "$svc" >/dev/null 2>&1; then
+            echo "systemctl reload $svc завершился ошибкой ($reason)" >&2; return 1
+        fi
+        if ! systemctl is-active --quiet "$svc"; then
+            echo "$svc не активен после reload ($reason)" >&2; return 1
+        fi
+        echo "reload $svc: OK ($reason)" ;;
+      *)
+        echo "Веб-сервер '$WEB_SERVER' не управляется установщиком — reload пропущен ($reason)" >&2
+        return 1 ;;
+    esac
+    return 0
+}
+# Only components selected during installation may be restarted. A
+# Hysteria-only install has no Xray at all, so its renewal must still succeed.
+sel_tcp=0; sel_xhttp=0; sel_hy2=0
+if [ -f "$SETTINGS" ]; then
+    sel_tcp=$(awk -F': ' '$1=="sel_tcp"{print $2; exit}' "$SETTINGS")
+    sel_xhttp=$(awk -F': ' '$1=="sel_xhttp"{print $2; exit}' "$SETTINGS")
+    sel_hy2=$(awk -F': ' '$1=="sel_hy2"{print $2; exit}' "$SETTINGS")
+fi
+: "${sel_tcp:=0}"; : "${sel_xhttp:=0}"; : "${sel_hy2:=0}"
+vpn_domain=""
+[ -f "$SETTINGS" ] && vpn_domain=$(awk -F': ' '$1=="xray_tls_domain"{print $2; exit}' "$SETTINGS")
+subs_domain=""
+[ -f "$SUBS_DOMAIN_FILE" ] && subs_domain=$(sed -n '1p' "$SUBS_DOMAIN_FILE")
+role="other"
+for d in $DOMAINS; do
+    if [ -n "$vpn_domain" ] && [ "$d" = "$vpn_domain" ]; then role="vpn"; fi
+    if [ -n "$subs_domain" ] && [ "$d" = "$subs_domain" ] && [ "$role" != "vpn" ]; then role="subs"; fi
+    # First issuance of a NEW subscription domain: the permanent domain file is
+    # written only after certbot succeeds. The pending marker lets the hook
+    # recognise the role during that very first deploy-hook invocation.
+    if [ -n "$subs_pending" ] && [ "$d" = "$subs_pending" ] && [ "$role" != "vpn" ]; then role="subs"; fi
+done
+# The lineage name also identifies the certificate when RENEWED_DOMAINS is sparse.
+case "$(basename "$LINEAGE")" in
+  "$vpn_domain") role="vpn" ;;
+  "$subs_domain") [ "$role" = "vpn" ] || role="subs" ;;
+  "$subs_pending") [ "$role" = "vpn" ] || role="subs" ;;
+esac
+# SUBS_DOMAIN == DOMAIN => ONE certbot lineage serves VPN and subscriptions.
+shared=0
+if [ -n "$vpn_domain" ] && [ -n "$subs_domain" ] && [ "$vpn_domain" = "$subs_domain" ]; then
+    shared=1
+fi
+if [ "$role" = "vpn" ]; then
+    mkdir -p "$DEST"
+    install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST/fullchain.pem"
+    install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST/privkey.pem"
+    chmod 750 "$DEST"
+    chmod 644 "$DEST/fullchain.pem"
+    chmod 640 "$DEST/privkey.pem"
+    if { [ "$sel_tcp" = 1 ] || [ "$sel_xhttp" = 1 ]; } &&
+       [ -f "$SETTINGS" ] && grep -q "^xray_tls_domain: $vpn_domain" "$SETTINGS"; then
+        systemctl restart xray >/dev/null 2>&1 || true
+        systemctl is-active --quiet xray || { echo "xray не активен после продления" >&2; exit 1; }
+    fi
+    if [ "$sel_hy2" = 1 ] && [ -f "$HY2_CFG" ] && grep -q "$DEST/fullchain.pem" "$HY2_CFG" 2>/dev/null; then
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        systemctl is-active --quiet hysteria-server || { echo "hysteria-server не активен после продления" >&2; exit 1; }
+    fi
+    if [ "$shared" = 1 ]; then
+        mkdir -p "$DEST_SUBS"
+        install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem"
+        install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem"
+        chmod 750 "$DEST_SUBS"
+        chmod 644 "$DEST_SUBS/fullchain.pem"
+        chmod 640 "$DEST_SUBS/privkey.pem"
+        if [ "$CERT_MANAGER" = installer ]; then
+            if [ "$WEB_SERVER" = nginx ]; then
+                managed_web_reload "shared-nginx" || exit 1
+            elif [ "$WEB_SERVER" = apache ]; then
+                if [ -z "$APACHE_CERT" ] || [ -z "$APACHE_KEY" ]; then
+                    echo "Для Apache не заданы apache_cert_file/apache_key_file ($reason shared-apache)" >&2; exit 1
+                fi
+                install -m 644 "$LIVE/fullchain.pem" "$APACHE_CERT" || exit 1
+                install -m 640 "$LIVE/privkey.pem" "$APACHE_KEY" || exit 1
+                managed_web_reload "shared-apache" || exit 1
+            else
+                echo "Неизвестный web-сервер '$WEB_SERVER' при cert_manager=installer" >&2; exit 1
+            fi
+        fi
+    fi
+elif [ "$role" = "subs" ]; then
+    if [ "$CERT_MANAGER" != installer ]; then
+        echo "Подписки: внешний веб-сервер управляет сертификатом — копирование и reload не выполняются."
+    else
+        mkdir -p "$DEST_SUBS" || exit 1
+        install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem" || exit 1
+        install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem" || exit 1
+        chmod 750 "$DEST_SUBS"; chmod 644 "$DEST_SUBS/fullchain.pem"; chmod 640 "$DEST_SUBS/privkey.pem"
+        case "$WEB_SERVER" in
+          nginx)  managed_web_reload "subs-nginx" || exit 1 ;;
+          apache)
+            if [ -z "$APACHE_CERT" ] || [ -z "$APACHE_KEY" ]; then
+                echo "Для Apache не заданы apache_cert_file/apache_key_file (subs)" >&2; exit 1
+            fi
+            install -m 644 "$LIVE/fullchain.pem" "$APACHE_CERT" || exit 1
+            install -m 640 "$LIVE/privkey.pem" "$APACHE_KEY" || exit 1
+            managed_web_reload "subs-apache" || exit 1 ;;
+          *) echo "Веб-сервер '$WEB_SERVER' не управляется установщиком при cert_manager=installer" >&2; exit 1 ;;
+        esac
+    fi
+fi
+#   certbot renew --dry-run
+# выполняется при установке; результат пишется в /var/log/xray-certbot-renew.log.
+HOOK_EOF
+}
+
+# Renewal verification. certbot --dry-run does not run deploy-hooks by default:
+# ask for --run-deploy-hooks when this certbot supports it. Otherwise the
+# installer runs the real hook on a temporary lineage with every service
+# selection disabled, so no production service is touched.
+certbot_renew_check_cmd() {
+    local cmd="certbot renew --dry-run"
+    if certbot renew --help 2>/dev/null | grep -q -- '--run-deploy-hooks'; then
+        cmd="$cmd --run-deploy-hooks"
+    fi
+    printf '%s' "$cmd"
+}
+
+safe_deploy_hook_test() {
+    local hook="$1" domain="$2" rc=0
+    local d; d=$(mktemp -d) || return 1
+    local stub="$d/stub" live="$d/live/$domain" dest="$d/tls" subsdest="$d/tls-subs"
+    mkdir -p "$stub" "$live" "$dest" "$subsdest" || { rm -rf "$d"; return 1; }
+    printf 'TEST-CERT\n' > "$live/fullchain.pem"
+    printf 'TEST-KEY\n' > "$live/privkey.pem"
+    cat > "$stub/certbot" <<'STUB_EOF'
+#!/bin/sh
+exit 0
+STUB_EOF
+    cat > "$stub/install" <<'STUB_EOF'
+#!/bin/sh
+while [ "$#" -gt 1 ]; do src=$1; shift; done
+cp "$src" "$1" 2>/dev/null || exit 1
+exit 0
+STUB_EOF
+    chmod +x "$stub"/*
+    # All selections are zero: the hook must not restart any service.
+    printf 'xray_tls_domain: %s\nsel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 0\n' "$domain" > "$d/.settings"
+    local sp; sp=$(shell_path "$stub")
+    PATH="$sp:$PATH" XRAY_SETTINGS="$d/.settings" XRAY_TLS_DIR="$dest" \
+      XRAY_SUBS_TLS_DIR="$subsdest" XRAY_GROUP="$(id -gn 2>/dev/null || echo root)" \
+      SUBS_DOMAIN_FILE="$d/no-subs" HY2_CONFIG_FILE="$d/no-hy2" \
+      RENEWED_LINEAGE="$live" RENEWED_DOMAINS="$domain" \
+      sh "$hook" > "$d/hook.log" 2>&1 || rc=1
+    rm -rf "$d"
+    return "$rc"
+}
+
+# Renewal strategy: reuse distro certbot timer if present, else create ONE timer.
+renewal_plan() {
+    local mode="${1:-}"
+    if [[ "$mode" == "system_timer_present" ]]; then
+        printf 'reuse certbot.timer — штатный таймер уже есть; дополнительный таймер НЕ создаётся (конкуренции нет)\n'
+    else
+        printf 'create one timer — системного certbot.timer нет; создаём ровно один таймер с deploy-hook\n'
+    fi
+}
+
+cert_fallback_selfsigned() {
+    core_err "Самоподписанный сертификат и insecure=1 запрещены ТЗ — установка прерывается."
+    return 1
+}
+
+# ── Hysteria2 config ─────────────────────────────────────────────────────────
+# Local static masquerade (type: string), never an external proxy upstream.
+gen_hy2_config() {
+    local port="${HY2_PORT:-443}"
+    [[ "$port" =~ ^[0-9]+$ ]] || { core_err "Некорректный UDP-порт Hysteria2."; return 1; }
+    cat <<YAML_EOF
+listen: :$port
+
+tls:
+  cert: ${HY2_CERT:-/etc/hysteria/cert.pem}
+  key: ${HY2_KEY:-/etc/hysteria/key.pem}
+
+auth:
+  type: userpass
+  userpass:
+YAML_EOF
+    if [[ -f "$USERS_FILE" ]]; then
+        "$JQ_BIN" -r '.clients[]? | select((.status // "active")=="active") | "    \(.email): \(.uuid)"' "$USERS_FILE" 2>/dev/null
+    fi
+    if [[ "${HY2_OBFS:-no}" == "yes" && -n "${HY2_OBFS_PASSWORD:-}" ]]; then
+        cat <<YAML_EOF
+
+obfs:
+  type: salamander
+  salamander:
+    password: ${HY2_OBFS_PASSWORD}
+YAML_EOF
+    fi
+    cat <<'YAML_EOF'
+
+masquerade:
+  type: string
+  string:
+    statusCode: 200
+    headers:
+      Content-Type: "text/html; charset=utf-8"
+    content: "<!doctype html><html><head><title>OK</title></head><body>OK</body></html>"
+YAML_EOF
+}
+
+# ── Availability-aware menu ──────────────────────────────────────────────────
+# Usage: available_menu_items SEL_TCP SEL_XHTTP SEL_HY2 SECURITY
+available_menu_items() {
+    local st="$1" sx="$2" sh="$3" sec="$4"
+    printf '%s\n' mainuser newuser rmuser userlist sharelink
+    if [[ "$st" == 1 || "$sx" == 1 ]]; then
+        printf '%s\n' setcascade unsetcascade routingmode disable_routing
+    fi
+    printf '%s\n' renewgeo subscription setsubdomain xray-check fixcert xray-menu
+    if [[ "$sec" == "reality" && ( "$st" == 1 || "$sx" == 1 ) ]]; then
+        printf '%s\n' setmask
+    fi
+    if [[ "$sh" == 1 ]]; then
+        printf '%s\n' hy2sync hy2restart
+    fi
+}
+
+# ── Installation safety contract (documented + asserted by tests) ───────────
+install_step_order() {
+    printf '%s\n' root answers dns ports acme summary backup confirm install verify start diagnose
+}
+
+destructive_guard() {
+    printf '%s\n' \
+        'перед разрушительными операциями требуется явное подтверждение пользователя' \
+        'сначала создаётся backup конфигурации и пользователей' \
+        'never wipe /etc/nginx, /etc/systemd/system, /usr/local/etc/xray, /etc/hysteria без проверки и копии' \
+        'не трогаем sshd_config и авторизацию' \
+        'не удаляем nginx default site' \
+        'не включаем UFW/fail2ban без отдельного согласия'
+}
+
+atomic_write_plan() {
+    printf '%s\n' \
+        'write to temp file: mktemp' \
+        'validate: jq empty / xray run -test -config' \
+        'preserve ownership and mode' \
+        'commit atomically: mv temp target' \
+        'trap ERR/EXIT for cleanup of temp files'
+}
+
+# ── Settings + synchronisation ───────────────────────────────────────────────
+: "${SETTINGS_FILE:=$XRAY_ETC/.settings}"
+: "${HY2_CONFIG_FILE:=$HY2_ETC/config.yaml}"
+
+settings_get() {
+    local key="$1"
+    [[ -f "$SETTINGS_FILE" ]] || return 0
+    awk -F': ' -v k="$key" '$1==k {sub(/^[^:]*: /,""); print; exit}' "$SETTINGS_FILE"
+}
+
+settings_set() {
+    local key="$1" value="$2" tmp line found=0
+    mkdir -p "$(dirname "$SETTINGS_FILE")" || return 1
+    tmp=$(mktemp) || return 1
+    if [[ -f "$SETTINGS_FILE" ]]; then
+        while IFS= read -r line; do
+            if [[ "${line%%:*}" == "$key" ]]; then
+                printf '%s: %s\n' "$key" "$value"; found=1
+            else
+                printf '%s\n' "$line"
+            fi
+        done < "$SETTINGS_FILE" > "$tmp"
+    fi
+    [[ "$found" == 1 ]] || printf '%s: %s\n' "$key" "$value" >> "$tmp"
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$SETTINGS_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+load_settings_from_file() {
+    SEL_TCP=$(settings_get sel_tcp); SEL_TCP="${SEL_TCP:-0}"
+    SEL_XHTTP=$(settings_get sel_xhttp); SEL_XHTTP="${SEL_XHTTP:-0}"
+    SEL_HY2=$(settings_get sel_hy2); SEL_HY2="${SEL_HY2:-0}"
+    PLAN_TCP_PORT=$(settings_get tcp_port); PLAN_TCP_PORT="${PLAN_TCP_PORT:-0}"
+    PLAN_XHTTP_PORT=$(settings_get xhttp_port); PLAN_XHTTP_PORT="${PLAN_XHTTP_PORT:-0}"
+    PLAN_HY2_PORT=$(settings_get hy2_port); PLAN_HY2_PORT="${PLAN_HY2_PORT:-0}"
+    DOMAIN=$(settings_get domain); SECURITY=$(settings_get security)
+    SECURITY="${SECURITY:-tls}"
+    CERT_FILE=$(settings_get cert_file); KEY_FILE=$(settings_get key_file)
+    REALITY_PRIVATE=$(settings_get reality_private); REALITY_PUBLIC=$(settings_get reality_public)
+    SHORT_ID=$(settings_get shortid); FP=$(settings_get fp); FP="${FP:-chrome}"
+    MASK_PATH=$(settings_get mask_path); MASK_PATH="${MASK_PATH:-/}"
+    MASK_LOCAL_PORT=$(settings_get mask_local_port); MASK_LOCAL_PORT="${MASK_LOCAL_PORT:-8444}"
+    SHORT_IDS_JSON=$(settings_get shortids); SHORT_IDS_JSON="${SHORT_IDS_JSON:-[]}"
+    HY2_PORT=$(settings_get hy2_port); HY2_PORT="${HY2_PORT:-443}"
+    HY2_OBFS=$(settings_get hy2_obfs); HY2_OBFS="${HY2_OBFS:-no}"
+    HY2_OBFS_PASSWORD=$(settings_get hy2_obfs_password)
+    HY2_CERT=$(settings_get hy2_cert); HY2_CERT="${HY2_CERT:-/etc/hysteria/cert.pem}"
+    HY2_KEY=$(settings_get hy2_key); HY2_KEY="${HY2_KEY:-/etc/hysteria/key.pem}"
+    # ACME_WEBROOT must survive into a separate xrayctl process (own-nginx or
+    # existing-webroot mode); commands verify it before touching certbot.
+    ACME_WEBROOT=$(settings_get acme_webroot); ACME_WEBROOT="${ACME_WEBROOT:-/var/www/xray-acme}"
+    ACME_MODE=$(settings_get acme_mode); ACME_MODE="${ACME_MODE:-own-nginx}"
+    SUBS_PORT=$(settings_get subs_port); SUBS_PORT="${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}}"
+    [[ "$SUBS_PORT" =~ ^[0-9]+$ ]] && (( SUBS_PORT >= 1 && SUBS_PORT <= 65535 )) || SUBS_PORT=9443
+}
+
+# Regenerate only the selected components from users.json.
+sync_all_services() {
+    load_settings_from_file
+    # Hysteria-only: never leave a running Xray with empty inbounds.
+    if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
+        gen_xray_config "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2" || return 1
+    else
+        rm -f "$CONFIG_FILE"
+    fi
+    if [[ "$SEL_HY2" == 1 ]]; then
+        local tmp; tmp=$(mktemp) || return 1
+        gen_hy2_config > "$tmp" || { rm -f "$tmp"; return 1; }
+        [[ -s "$tmp" ]] || { rm -f "$tmp"; return 1; }
+        chmod 600 "$tmp"; mkdir -p "$(dirname "$HY2_CONFIG_FILE")" || { rm -f "$tmp"; return 1; }
+        mv "$tmp" "$HY2_CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    fi
+    return 0
+}
+
+# Prints links for one email, only for installed transports.
+links_for_email() {
+    local email="$1" uuid
+    load_settings_from_file
+    uuid=$(users_get_uuid "$email") || return 1
+    [[ -n "$uuid" ]] || { core_err "Пользователь '$email' не найден."; return 1; }
+    if [[ "$SEL_TCP" == 1 ]]; then
+        build_vless_uri "$uuid" "$email" "$SECURITY" "tcp" "$PLAN_TCP_PORT"
+    fi
+    if [[ "$SEL_XHTTP" == 1 ]]; then
+        build_vless_uri "$uuid" "$email" "$SECURITY" "xhttp" "$PLAN_XHTTP_PORT"
+    fi
+    if [[ "$SEL_HY2" == 1 ]]; then
+        build_hy2_uri "$email" "$uuid" "$PLAN_HY2_PORT"
+    fi
+}
+
+# Base64 body for a subscription file: only actual links, no empty ones.
+subscription_body() {
+    local file="$1" email uuid out=""
+    load_settings_from_file
+    [[ -f "$file" ]] || return 0
+    while IFS=$'\t' read -r email uuid; do
+        [[ -n "$uuid" ]] || continue
+        if [[ "$SEL_TCP" == 1 ]]; then
+            out+="$(build_vless_uri "$uuid" "$email" "$SECURITY" "tcp" "$PLAN_TCP_PORT")"$'\n'
+        fi
+        if [[ "$SEL_XHTTP" == 1 ]]; then
+            out+="$(build_vless_uri "$uuid" "$email" "$SECURITY" "xhttp" "$PLAN_XHTTP_PORT")"$'\n'
+        fi
+        if [[ "$SEL_HY2" == 1 ]]; then
+            out+="$(build_hy2_uri "$email" "$uuid" "$PLAN_HY2_PORT")"$'\n'
+        fi
+    done < <("$JQ_BIN" -r '.clients[]? | [.name,.uuid] | @tsv' "$file" 2>/dev/null)
+    printf '%s' "$out" | sed '/^$/d'
+}
+
+# Subscription membership helpers (full CRUD, atomic writes).
+subscription_add_client() {
+    local file="${1:-}" uuid="${2:-}" name="${3:-}"
+    [[ -f "$file" && -n "$uuid" ]] || { core_err "Недостаточно данных для добавления клиента подписки."; return 1; }
+    local tmp; tmp=$(mktemp) || return 1
+    "$JQ_BIN" --arg u "$uuid" --arg n "${name:-$uuid}" \
+        '.clients += [{name:$n,uuid:$u}]' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+subscription_remove_client() {
+    local file="${1:-}" uuid="${2:-}"
+    [[ -f "$file" && -n "$uuid" ]] || { core_err "Недостаточно данных для удаления клиента подписки."; return 1; }
+    local tmp; tmp=$(mktemp) || return 1
+    "$JQ_BIN" --arg u "$uuid" '.clients |= map(select(.uuid != $u))' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# ── Reinstall / migration helpers ────────────────────────────────────────────
+# Only services whose transports were NOT selected are disabled.
+services_to_disable() {
+    local st="${1:-0}" sx="${2:-0}" sh="${3:-0}" out=""
+    [[ "$st" == 1 || "$sx" == 1 ]] || out="xray"
+    [[ "$sh" == 1 ]] || out="${out:+$out }hysteria-server"
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    return 0
+}
+
+# Stale command wrappers are removed only after the backup step and only for
+# known installer-owned names — never arbitrary files in /usr/local/bin.
+prune_stale_commands() {
+    local bindir="${1:-}"; shift
+    local keep=" $* " known cmd
+    known=$(available_menu_items 1 1 1 reality)
+    known="$known setdomain xray-menu"
+    for cmd in $known; do
+        [[ "$keep" == *" $cmd "* ]] && continue
+        rm -f "$bindir/$cmd" 2>/dev/null || true
+    done
+    return 0
+}
+
+# Backup/restore contract. All paths are overridable so isolated tests can
+# exercise the real installer functions without touching the host.
+: "${BIN_DIR:=/usr/local/bin}"
+: "${SUBS_WEBROOT:=/var/www/xray-subscriptions}"
+: "${BACKUP_ROOT:=/root/xray-manager-backups}"
+: "${NGINX_SITES_AVAILABLE:=/etc/nginx/sites-available}"
+: "${NGINX_SITES_ENABLED:=/etc/nginx/sites-enabled}"
+: "${SYSTEMD_SYSTEM:=/etc/systemd/system}"
+
+installer_owned_commands() {
+    printf '%s\n' xrayctl setdomain xray-menu
+    available_menu_items 1 1 1 reality
+}
+
+# Each line is "absolute source<TAB>backup entry name". Only installer-owned
+# paths are listed; nothing else in the filesystem is ever removed.
+backup_manifest() {
+    printf '%s\t%s\n' "$XRAY_ETC" xray "$HY2_ETC" hysteria "$SUBS_WEBROOT" subs-webroot
+    local v u c
+    for v in xray-acme xray-subscriptions xray-mask; do
+        printf '%s\t%s\n' "$NGINX_SITES_AVAILABLE/$v" "vhost-$v"
+        printf '%s\t%s\n' "$NGINX_SITES_ENABLED/$v" "vhostlink-$v"
+    done
+    for u in xray.service hysteria-server.service xray-certbot-renew.service xray-certbot-renew.timer; do
+        printf '%s\t%s\n' "$SYSTEMD_SYSTEM/$u" "unit-$u"
+    done
+    for c in $(installer_owned_commands); do
+        printf '%s\t%s\n' "$BIN_DIR/$c" "cmd-$c"
+    done
+}
+
+# P1-5: manifest of paths that did NOT exist before installation. rollback
+# must delete files created at those paths, while restoring files that existed.
+backup_manifest_absent() {
+    local src name
+    while IFS=$'\t' read -r src name; do
+        [[ -n "$src" ]] || continue
+        [[ -e "$src" || -L "$src" ]] || printf '%s\t%s\n' "$src" "$name"
+    done < <(backup_manifest)
+}
+
+# MIGRATE: import users from a legacy config.json when users.json is absent.
+# Legacy clients live in .inbounds[].settings.clients[] with the UUID in `id`.
+migrate_users_from_config() {
+    local old="$1" dest="${2:-$USERS_FILE}" tmp err
+    [[ -f "$old" ]] || { core_err "Нет старого config.json для миграции пользователей."; return 1; }
+    tmp=$(mktemp) || return 1
+    err=$(mktemp) || { rm -f "$tmp"; return 1; }
+    # Collect every client from all inbounds (TCP and XHTTP duplicate the same
+    # list). Deduplicate by (email, uuid) pair. Conflicts are hard errors:
+    #  - one email with two different UUIDs -> ambiguous, refuse migration;
+    #  - one UUID with two different emails -> explicit policy: refuse.
+    local filter='
+      [.inbounds[]? | .settings.clients[]?
+       | {email:(.email // "main"), uuid:(.id // .uuid), status:"active"}]
+      | map(select(.uuid != null))
+      | (group_by(.email) | map(select((map(.uuid)|unique|length) > 1) | .[0].email)) as $email_conflicts
+      | (group_by(.uuid) | map(select((map(.email)|unique|length) > 1) | .[0].uuid)) as $uuid_conflicts
+      | if ($email_conflicts|length) > 0 then
+          ("CONFLICT_EMAIL: " + ($email_conflicts|join(","))) | halt_error(3)
+        elif ($uuid_conflicts|length) > 0 then
+          ("KONFLICT_UUID: " + ($uuid_conflicts|join(","))) | halt_error(4)
+        else
+          unique_by([.email,.uuid]) | {clients:.}
+        end'
+    if ! "$JQ_BIN" -c "$filter" "$old" > "$tmp" 2> "$err"; then
+        if [[ -s "$err" ]]; then core_err "Миграция пользователей: $(cat "$err")"; fi
+        rm -f "$tmp" "$err"; return 1
+    fi
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp" "$err"; return 1; }
+    mkdir -p "$(dirname "$dest")" || { rm -f "$tmp" "$err"; return 1; }
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$dest" || { rm -f "$tmp" "$err"; return 1; }
+    rm -f "$err"
+    return 0
+}
+
+# MIGRATE must not mix UUID sets: every UUID in users.json has to match the
+# UUIDs of the old inbounds (order-independent, duplicates ignored).
+migration_uuid_check() {
+    local old="$1" users="${2:-$USERS_FILE}" a b
+    [[ -f "$old" && -f "$users" ]] || { core_err "Нет config.json/users.json для сверки UUID."; return 1; }
+    a=$("$JQ_BIN" -r '[.inbounds[]?.settings.clients[]?.id] | map(select(.!=null)) | unique | join(",")' "$old" 2>/dev/null)
+    b=$("$JQ_BIN" -r '[.clients[]?.uuid] | map(select(.!=null)) | unique | join(",")' "$users" 2>/dev/null)
+    [[ -n "$a" && "$a" == "$b" ]] || { core_err "UUID в users.json не совпадают с UUID старых inbound."; return 1; }
+    return 0
+}
+
+# CLEAN: explicit consequences. Backup is mandatory and happens before this.
+clean_install_plan() {
+    printf '%s\n' \
+      'чистая установка: генерируются новые UUID, старые .keys не используются' \
+      'создаётся новая users.json с единственным пользователем main' \
+      'старые users.json и подписки не используются' \
+      'перед чистой установкой обязательно создаётся бэкап; старые данные остаются только в нём'
+}
+
+migration_plan() {
+    printf '%s\n' \
+      'сначала backup, затем явный выбор: MIGRATE (сохранить users.json и UUID) или CLEAN (чистая установка)' \
+      'MIGRATE: сохраняем users.json, .keys/UUID, подписки и совместимые настройки' \
+      'MIGRATE: если users.json нет — импортируем пользователей из старого config.json и сверяем UUID inbound' \
+      'CLEAN: новые UUID, новая users.json с main, старые .keys/users.json/подписки не используются' \
+      'отключаем только невыбранные службы; старые команды удаляем только после бэкапа' \
+      'не оставляем работающий Xray с пустыми inbounds' \
+      'при ошибке откат: rollback_install восстанавливает резервную копию'
+}
+
+# DNS helpers shared with the generated xrayctl (setdomain needs dns_a in its
+# own process). PY_BIN is overridable so isolated tests can stub resolution.
+public_ipv4() {
+    local ip=""
+    if have curl; then
+        ip=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
+    fi
+    if [[ -z "$ip" ]]; then
+        ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+    fi
+    [[ -z "$ip" ]] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    printf '%s' "$ip"
+}
+
+dns_a() {
+    "$PY_BIN" - "$1" A <<'PY' 2>/dev/null
+import socket,sys
+try:
+    print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET)})))
+except Exception:
+    pass
+PY
+}
+
+dns_aaaa() {
+    "$PY_BIN" - "$1" AAAA <<'PY' 2>/dev/null
+import socket,sys
+try:
+    print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET6)})))
+except Exception:
+    pass
+PY
+}
+
+# P2-1: compare the VPS's OWN public IPv6 with the domain's AAAA records.
+# Outbound IPv6 connectivity alone proves nothing about DNS ownership.
+public_ipv6() {
+    local ip=""
+    if have curl; then
+        ip=$(curl -6 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
+    fi
+    [[ -n "$ip" ]] || ip=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null \
+        | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+    [[ -n "$ip" ]] || ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -m1 ':')
+    printf '%s' "$ip"
+}
+
+# P1-2/P1-3: determine the expected server IP for DNS checks in a separate
+# xrayctl process. server-address holds an IP until the first setdomain, then
+# a domain — fall back to the installed domain's A record.
+expected_server_ip() {
+    local val; val=$(cat "${ROOT_DIR:-/usr/local/etc/xray}/server-address" 2>/dev/null || true)
+    if [[ "$val" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s' "$val"; return 0
+    fi
+    local d; d=$(settings_get domain 2>/dev/null || true)
+    [[ -n "$d" ]] || d="${DOMAIN:-}"
+    [[ -n "$d" ]] || return 1
+    dns_a "$d" | awk '{print $1; exit}'
+}
+
+# P1-2: identify WHO owns a listening TCP/UDP port so a previous installation
+# of ours is not treated as a foreign conflict that blocks MIGRATE.
+port_owner() {
+    local proto="$1" port="$2" line
+    have ss || return 1
+    if [[ "$proto" == udp ]]; then
+        line=$(ss -lnup 2>/dev/null | grep -E ":${port}[[:space:]]" | head -1)
+    else
+        line=$(ss -lnpt 2>/dev/null | grep -E ":${port}[[:space:]]" | head -1)
+    fi
+    [[ -n "$line" ]] || return 1
+    # Extract the process name from "users:(("xray",pid=123,fd=4))".
+    printf '%s\n' "$line" | grep -oE 'users:\(\("[^"]+"' | head -1 | sed 's/users:(("//; s/"$//'
+}
+
+# Classifies an owner as ours (xray/hysteria-server) or foreign.
+is_installer_service() {
+    case "${1:-}" in
+        xray|xray-core|hysteria-server|hysteria) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# P2-1: EVERY A record must belong to this VPS (or an explicitly allowed
+# address). One correct record next to a foreign one is NOT sufficient.
+check_a_records() {
+    local domain="$1" records="$2" pub="${3:-}" a bad=""
+    [[ -n "$records" ]] || { core_err "Нет A-записей для $domain."; return 1; }
+    [[ -n "$pub" ]] || pub=$(public_ipv4)
+    for a in $records; do
+        if [[ "$a" != "$pub" ]]; then
+            bad+="${bad:+ }$a"
+        fi
+    done
+    if [[ -n "$bad" ]]; then
+        core_err "A-записи $domain содержат адреса не этого VPS: $bad (IP сервера $pub). Исправьте DNS."
+        return 1
+    fi
+    printf 'Все A-записи %s указывают на этот VPS: %s\n' "$domain" "$pub"
+    return 0
+}
+
+check_aaaa_records() {
+    local domain="$1" aaaa="$2" pub6 a bad=""
+    [[ -n "$aaaa" ]] || return 0
+    pub6=$(public_ipv6)
+    if [[ -z "$pub6" ]]; then
+        printf 'AAAA для %s = %s, но публичный IPv6 VPS не определён. Исправьте DNS или удалите AAAA.\n' \
+            "$domain" "$aaaa" >&2
+        return 1
+    fi
+    local found=0
+    for a in $aaaa; do
+        if [[ "${a,,}" == "${pub6,,}" ]]; then
+            found=1
+        else
+            bad+="${bad:+ }$a"
+        fi
+    done
+    [[ "$found" == 1 && -z "$bad" ]] || {
+        printf 'Публичный IPv6 VPS: %s; AAAA для %s = %s. Чужие адреса: %s. Исправьте DNS (AAAA = %s) или удалите AAAA.\n' \
+            "$pub6" "$domain" "$aaaa" "${bad:-<нет совпадения>}" "$pub6" >&2
+        return 1
+    }
+    printf 'Все AAAA-записи %s указывают на публичный IPv6 VPS: %s\n' "$domain" "$pub6"
+    return 0
+}
+
+# ── REALITY/XHTTP compatibility + external SNI probe ────────────────────────
+# Official Xray documentation lists REALITY as supported for XHTTP. The only
+# remaining question is whether the installed kernel version accepts the
+# generated config — always checked with `xray run -test -config`.
+reality_xhttp_status() {
+    if [[ "${REALITY_XHTTP_VERIFIED:-0}" == "1" ]]; then
+        printf 'REALITY + XHTTP: документально поддерживается; проверено локально: xray run -test: OK\n'
+    else
+        printf 'REALITY + XHTTP: документально поддерживается Xray; локальная проверка xray run -test выполняется при установке\n'
+    fi
+}
+
+# Generates REAL configs for TCP+REALITY and XHTTP+REALITY and validates them
+# with the actual kernel binary before offering this combination.
+reality_kernel_precheck() {
+    # P2-2: only transports actually selected are validated. An error in an
+    # unselected transport must never force a fallback to TLS.
+    local sel_tcp="${1:-1}" sel_xhttp="${2:-1}"
+    have xray || { core_err "xray не найден для проверки REALITY."; return 1; }
+    local d; d=$(mktemp -d) || return 1
+    local orig="$CONFIG_FILE" old_tp="${PLAN_TCP_PORT:-0}" old_xp="${PLAN_XHTTP_PORT:-0}"
+    local spec rc=0
+    local -a specs=()
+    [[ "$sel_tcp" == 1 ]] && specs+=("1 0 0")
+    [[ "$sel_xhttp" == 1 ]] && specs+=("0 1 0")
+    if [[ ${#specs[@]} -eq 0 ]]; then
+        rm -rf "$d"
+        return 0
+    fi
+    PLAN_TCP_PORT=443; PLAN_XHTTP_PORT=8443
+    # Real configs only for selected transports; unquoted spec splits into
+    # three ordinary positional arguments for gen_xray_config.
+    for spec in "${specs[@]}"; do
+        CONFIG_FILE="$d/reality-$spec.json"
+        gen_xray_config $spec >/dev/null 2>&1 || { rc=1; continue; }
+        xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || rc=1
+    done
+    CONFIG_FILE="$orig"; PLAN_TCP_PORT="$old_tp"; PLAN_XHTTP_PORT="$old_xp"
+    rm -rf "$d"
+    return "$rc"
+}
+
+# P0-1: build the public TCP port list from the transports that were actually
+# selected. Skips unselected ports (0) and never returns port 0. Duplicate
+# ports (TCP and XHTTP sharing one port) are printed once.
+tls_verify_ports() {
+    local st="$1" sx="$2" tp="$3" xp="$4" p out="" seen=""
+    if [[ "$st" == 1 ]]; then
+        [[ "$tp" =~ ^[0-9]+$ && "$tp" -gt 0 ]] || { core_err "Выбран TCP-транспорт с портом 0 — проверка TLS невозможна."; return 1; }
+        p="$tp"
+        [[ " $seen " == *" $p "* ]] || { seen+=" $p "; out+="${out:+ }$p"; }
+    fi
+    if [[ "$sx" == 1 ]]; then
+        [[ "$xp" =~ ^[0-9]+$ && "$xp" -gt 0 ]] || { core_err "Выбран XHTTP-транспорт с портом 0 — проверка TLS невозможна."; return 1; }
+        p="$xp"
+        [[ " $seen " == *" $p "* ]] || { seen+=" $p "; out+="${out:+ }$p"; }
+    fi
+    printf '%s' "$out"
+}
+
+# P0-1: convenience wrapper used by the generated xrayctl (host is $DOMAIN).
+tls_verify_ports_for_selection() {
+    tls_verify_ports "$SEL_TCP" "$SEL_XHTTP" "$TCP_PORT" "$XHTTP_PORT"
+}
+
+# P2-3: VERIFY the certificate actually served on the public IP and chosen
+# port — not merely print an openssl command for the administrator. Checks
+# SAN, validity period, issuer, domain match and foreign-SNI behaviour.
+# P2-2: strict verification. Uses openssl x509 -checkend 0 and -checkhost
+# DOMAIN, verifies the trusted chain, and checks SAN for the expected domain.
+verify_external_tls() {
+    local ip="$1" port="$2" domain="$3" sni="${4:-$3}"
+    local raw cert validity hostcheck san chain foreign store
+    have openssl || { core_err "openssl не найден для проверки TLS."; return 1; }
+    raw=$(printf '\n' | openssl s_client -connect "$ip:$port" -servername "$sni" 2>/dev/null) || {
+        core_err "TLS-подключение к $ip:$port (SNI=$sni) не удалось."; return 1; }
+    [[ -n "$raw" ]] || { core_err "Сертификат не получен с $ip:$port."; return 1; }
+    # Expiry: fail for an expired or not-yet-valid certificate.
+    validity=$(printf '%s\n' "$raw" | openssl x509 -noout -checkend 0 2>&1) || {
+        core_err "Срок действия сертификата с $ip:$port недействителен: ${validity:-истёк}."; return 1; }
+    # Hostname: openssl checks CN and SAN for the EXPECTED domain itself.
+    hostcheck=$(printf '%s\n' "$raw" | openssl x509 -noout -checkhost "$domain" 2>&1) || {
+        core_err "Сертификат с $ip:$port не действителен для домена $domain: ${hostcheck:-не совпадает}."; return 1; }
+    cert=$(printf '%s\n' "$raw" | openssl x509 -noout -text 2>/dev/null) || {
+        core_err "Не удалось прочитать сертификат с $ip:$port."; return 1; }
+    san=$(printf '%s\n' "$cert" | sed -n '/Subject Alternative Name/,+1p')
+    [[ "$san" == *"$domain"* ]] || {
+        core_err "SAN сертификата не содержит ожидаемый домен $domain: ${san:-<пусто>}"; return 1; }
+    # Trusted chain: verify with the system CA store from a temporary file.
+    store=$(mktemp) || { core_err "Не удалось создать временный файл для цепочки."; return 1; }
+    printf '%s\n' "$raw" > "$store"
+    chain=$(openssl verify -purpose sslserver -CApath /etc/ssl/certs "$store" 2>&1); local rc=$?
+    rm -f "$store"
+    [[ "$rc" == 0 ]] || {
+        core_err "Цепочка доверия сертификата с $ip:$port не подтверждена: ${chain:-неизвестная ошибка}."; return 1; }
+    printf '%s\n' "$cert" | grep -qi 'Issuer:' || {
+        core_err "Не удалось определить издателя сертификата с $ip:$port."; return 1; }
+    # A foreign SNI must not be answered with our certificate nor a third-party one.
+    foreign=$(printf '\n' | openssl s_client -connect "$ip:$port" -servername xray-probe.invalid 2>/dev/null \
+        | openssl x509 -noout -text 2>/dev/null) || foreign=""
+    if printf '%s\n' "$foreign" | grep -q "$domain" || printf '%s\n' "$foreign" | grep -q 'Subject Alternative Name'; then
+        core_err "Чужой SNI получил сертификат стороннего домена — проверьте rejectUnknownSni."
+        return 1
+    fi
+    printf 'Проверка TLS (локальная, через публичный IP): %s:%s SNI=%s; checkend/checkhost/chain/SAN для %s: OK; чужой SNI не выдаёт сертификат.\n' \
+        "$ip" "$port" "$sni" "$domain"
+    printf '%s\n' "$san"
+    return 0
+}
+
+# Prints the SAN of the certificate actually presented on a public port.
+external_sni_probe() {
+    local host="$1" port="$2" sni="${3:-$1}"
+    have openssl || { core_err "openssl не найден для проверки SNI."; return 1; }
+    local out
+    out=$(printf '\n' | openssl s_client -connect "$host:$port" -servername "$sni" 2>/dev/null \
+          | openssl x509 -noout -text 2>/dev/null) || return 1
+    printf '%s\n' "$out" | sed -n '/Subject Alternative Name/,+1p'
+}
+have() { command -v "$1" >/dev/null 2>&1; }

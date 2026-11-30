@@ -476,6 +476,99 @@ JQEOF
     return 0
 }
 
+# Parses hysteria2:// (also hy2://) upstream link. Sets the same CAS_* globals
+# as parse_cascade_link plus CAS_PROTO=hy2 / CAS_OBFS / CAS_OBFS_PASSWORD.
+# Hysteria2 is QUIC/UDP based and REQUIRES TLS; there is no REALITY variant.
+parse_hy2_cascade_link() {
+    local url="${1:-}" rest frag pair k v
+    declare -A vp=()
+    [[ "$url" == hysteria2://* || "$url" == hy2://* ]] || {
+        core_err "Это не hysteria2:// ссылка."; return 1;
+    }
+    rest="${url#*://}"
+    frag=""
+    if [[ "$rest" == *"#"* ]]; then
+        frag="${rest##*#}"; frag=$(uri_encode_decode "$frag")
+        rest="${rest%%#*}"
+    fi
+    local hostport="${rest%%\?*}" query=""
+    hostport="${hostport%/}"
+    [[ "$rest" == *"?"* ]] && query="${rest#*\?}"
+    [[ "$hostport" == *@* ]] || { core_err "В hysteria2-ссылке отсутствует auth перед @."; return 1; }
+    CAS_ID="${hostport%%@*}"
+    hostport="${hostport#*@}"
+    if [[ "$hostport" == \[* ]]; then
+        CAS_ADDRESS="${hostport%%]*}"; CAS_ADDRESS="${CAS_ADDRESS#[}"
+        CAS_PORT="${hostport##*]:}"
+    else
+        CAS_ADDRESS="${hostport%%:*}"; CAS_PORT="${hostport##*:}"
+    fi
+    [[ -n "$CAS_ID" ]] || { core_err "В ссылке отсутствует auth (пароль перед @)."; return 1; }
+    [[ -n "$CAS_ADDRESS" ]] || { core_err "В ссылке отсутствует адрес сервера."; return 1; }
+    [[ "$CAS_PORT" =~ ^[0-9]+$ ]] || { core_err "Не удалось определить порт в hysteria2-ссылке."; return 1; }
+    local IFS='&'
+    for pair in $query; do
+        k="${pair%%=*}"; v="${pair#*=}"
+        vp["$k"]="$(uri_encode_decode "$v")"
+    done
+    CAS_SNI="${vp[sni]:-}"
+    CAS_OBFS="${vp[obfs]:-}"
+    CAS_OBFS_PASSWORD="${vp[obfs-password]:-}"
+    CAS_NAME="${frag:-hy2-cascade}"
+    CAS_PROTO=hy2
+    [[ -n "$CAS_SNI" ]] || { core_err "Для Hysteria2 обязателен sni (TLS обязателен)."; return 1; }
+    if [[ -n "$CAS_OBFS" ]]; then
+        [[ "$CAS_OBFS" == salamander ]] || { core_err "Неподдерживаемый obfs='$CAS_OBFS' (ожидался salamander)."; return 1; }
+        [[ -n "$CAS_OBFS_PASSWORD" ]] || { core_err "Для obfs=salamander нужен obfs-password."; return 1; }
+    fi
+    return 0
+}
+
+# Applies a Hysteria2 upstream as Xray's hysteria outbound (version 2, QUIC
+# transport, TLS required). UDP masking is configured via finalmask.udp.
+apply_hy2_cascade_config() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" filter tmp
+    filter=$(cat <<'JQEOF'
+def mask:
+  (if $obfs == "salamander" then
+      {udp: [{type: "salamander", settings: {password: $obfspass}}]}
+   else {} end);
+.
+| .outbounds = (
+    ([.outbounds[]? | select(.tag != "cascade")] + [{
+      protocol: "hysteria", tag: "cascade",
+      settings: {version: 2, address: $address, port: $port},
+      streamSettings: {
+        network: "hysteria", security: "tls",
+        tlsSettings: {serverName: $sni, alpn: ["h3"]},
+        hysteriaSettings: {version: 2, auth: $auth, udpIdleTimeout: 60},
+        finalmask: mask
+      }
+    }])
+  )
+| .routing = (
+    .routing | .domainStrategy = "IPIfNonMatch" |
+    .rules = (
+      ([.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default")]
+       + [{type: "field", network: "tcp,udp", outboundTag: "cascade", comment: "cascade-default"}])
+    )
+  )
+JQEOF
+)
+    tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" \
+        --arg address "$CAS_ADDRESS" --argjson port "$CAS_PORT" --arg auth "$CAS_ID" \
+        --arg sni "$CAS_SNI" --arg obfs "$CAS_OBFS" --arg obfspass "$CAS_OBFS_PASSWORD" \
+        "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
 # Removes cascade and restores the default direct rule, keeping all exceptions.
 unset_cascade_config() {
     local filter
@@ -526,6 +619,209 @@ disable_routing_config() {
     "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
     chmod 640 "$tmp" 2>/dev/null || true
     mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# ── Server state and safe cascade management (v8) ───────────────────────────
+# Read-only. Never starts the installer, never writes, never touches certs.
+server_state() {
+    local cfg="${CONFIG_FILE:-$XRAY_ETC/config.json}" found=""
+    local settings="${SETTINGS:-$XRAY_ETC/.settings}"
+    local hy="${HY2_CONFIG_FILE:-$HY2_ETC/config.yaml}"
+    [[ -f "$cfg" ]] && found="${found:+$found,}config"
+    [[ -f "$settings" ]] && found="${found:+$found,}settings"
+    [[ -f "$hy" ]] && found="${found:+$found,}hysteria"
+    [[ -z "$found" ]] && { printf 'clean\n'; return 0; }
+    if [[ -f "$cfg" ]] && ! "$JQ_BIN" -e . "$cfg" >/dev/null 2>&1; then
+        printf 'partial\n'
+        return 0
+    fi
+    printf 'installed\n'
+    return 0
+}
+
+installed_transports() {
+    local t=0 x=0 h=0
+    if declare -F settings_get >/dev/null 2>&1; then
+        t=$(settings_get sel_tcp 2>/dev/null || echo 0)
+        x=$(settings_get sel_xhttp 2>/dev/null || echo 0)
+        h=$(settings_get sel_hy2 2>/dev/null || echo 0)
+    else
+        local s="${SETTINGS:-$XRAY_ETC/.settings}"
+        t=$(awk -F': ' '$1=="sel_tcp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+        x=$(awk -F': ' '$1=="sel_xhttp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+        h=$(awk -F': ' '$1=="sel_hy2"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+    fi
+    printf 'tcp=%s xhttp=%s hy2=%s\n' "${t:-0}" "${x:-0}" "${h:-0}"
+}
+
+# A config is usable for cascade edits only when JSON parses, arrays exist,
+# tags are unique, and every rule points at an existing outbound.
+cascade_config_valid() {
+    local f="${1:-${CONFIG_FILE:-$XRAY_ETC/config.json}}"
+    [[ -f "$f" ]] || return 1
+    "$JQ_BIN" -e '
+      (.outbounds | type == "array") and
+      (.routing.rules | type == "array") and
+      (([.outbounds[].tag] | unique | length) == ([.outbounds[]] | length)) and
+      (([.routing.rules[]? | .outboundTag] - [.outbounds[].tag]
+        | map(select(. != null and . != "")) | length) == 0)
+    ' "$f" >/dev/null 2>&1
+}
+
+# Prints: enabled | dormant | disabled | unknown. Unknown never leads to a write.
+cascade_state() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" n used
+    if [[ ! -f "$f" ]] || ! cascade_config_valid "$f"; then
+        printf 'unknown\n'; return 1
+    fi
+    n=$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade")] | length' "$f" 2>/dev/null || echo 0)
+    used=$("$JQ_BIN" -r '[.routing.rules[]? | select(.outboundTag == "cascade")] | length' "$f" 2>/dev/null || echo 0)
+    if (( n > 1 )); then printf 'unknown\n'; return 1; fi
+    if (( used > 0 )); then
+        printf 'enabled\n'; return 0
+    fi
+    if (( n > 0 )); then
+        printf 'dormant\n'; return 0
+    fi
+    printf 'disabled\n'; return 0
+}
+
+cascade_info() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state
+    state=$(cascade_state 2>/dev/null)
+    printf 'state=%s\n' "$state"
+    if [[ -f "$f" ]] && cascade_config_valid "$f"; then
+        printf 'protocol=%s\n' "$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade") | .protocol] | (if length == 0 then "-" else .[0] end)' "$f" 2>/dev/null || echo '-')"
+        printf 'default_rule=%s\n' "$("$JQ_BIN" -r '[.routing.rules[]? | select(.comment == "default-rule" or .comment == "cascade-default") | .outboundTag] | (if length == 0 then "-" else join(",") end)' "$f" 2>/dev/null || echo '-')"
+    else
+        printf 'protocol=-\ndefault_rule=-\n'
+    fi
+}
+
+cascade_backup() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" dest
+    [[ -f "$f" ]] || return 1
+    dest="${f}.cascade-backup.$(date +%Y%m%d%H%M%S)"
+    cp -a "$f" "$dest" >/dev/null 2>&1 || return 1
+    printf 'backup=%s\n' "$dest"
+}
+
+# Disable routing through cascade, keep the outbound (so it can be enabled
+# again) and keep every other transport, certificate and routing exception.
+# Idempotent: an already disabled config is NOT rewritten.
+cascade_disable_config() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state tmp direct
+    state=$(cascade_state 2>/dev/null)
+    [[ "$state" != unknown ]] || { core_err "Состояние каскада не определено — конфигурация не изменяется."; return 1; }
+    direct=$("$JQ_BIN" -r 'any(.routing.rules[]?; .comment == "default-rule" and .outboundTag == "direct")' "$f" 2>/dev/null || echo false)
+    if [[ "$state" == disabled && "$direct" == true ]]; then
+        printf 'no-op: каскад уже отключён, конфигурация не изменена\n'
+        return 0
+    fi
+    if [[ "$state" == dormant && "$direct" == true ]]; then
+        printf 'no-op: каскад не используется в маршрутизации, конфигурация не изменена\n'
+        return 0
+    fi
+    cascade_backup >/dev/null || { core_err "Не удалось создать резервную копию конфигурации."; return 1; }
+    tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" '
+      .routing.rules = (
+        [.routing.rules[]? | select(.comment != "cascade-default" and .comment != "default-rule")]
+        + [{type: "field", network: "tcp,udp", outboundTag: "direct", comment: "default-rule"}]
+      )
+    ' "$f" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    if ! cascade_config_valid "$tmp"; then
+        core_err "Итоговая конфигурация не прошла проверку — исходный файл сохранён."
+        rm -f "$tmp"; return 1
+    fi
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    printf 'cascade disabled: default=direct, outbound сохранён для повторного включения\n'
+    return 0
+}
+
+# Enable/replace cascade from a link. Backup + validation before any change.
+cascade_enable_config() {
+    local url="${1:-}" f="${CONFIG_FILE:-$XRAY_ETC/config.json}" tmp
+    [[ -n "$url" ]] || { core_err "Пустая ссылка каскада."; return 1; }
+    [[ -f "$f" ]] || { core_err "Нет конфигурации Xray — сначала установите сервер."; return 1; }
+    local bk; bk=$(cascade_backup) || { core_err "Не удалось создать резервную копию конфигурации."; return 1; }
+    bk="${bk#backup=}"
+    case "$url" in
+        vless://*) parse_cascade_link "$url" || return 1; apply_cascade_config || return 1 ;;
+        hysteria2://*|hy2://*) parse_hy2_cascade_link "$url" || return 1; apply_hy2_cascade_config || return 1 ;;
+        *) core_err "Неподдерживаемая ссылка каскада."; return 1 ;;
+    esac
+    if ! cascade_config_valid "$f"; then
+        cp -a "$bk" "$f" >/dev/null 2>&1 || true
+        core_err "Итоговая конфигурация не прошла проверку — исходный файл восстановлен из резервной копии."
+        return 1
+    fi
+    if [[ -n "${SETTINGS:-}" && -f "$SETTINGS" ]] && declare -F settings_set >/dev/null 2>&1; then
+        settings_set cascade_uri "$url" || true
+    fi
+    printf 'cascade enabled\n'
+    return 0
+}
+
+cascade_verify() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state
+    state=$(cascade_state 2>/dev/null)
+    printf 'state=%s\n' "$state"
+    if [[ "$state" == unknown ]]; then
+        core_err "Конфигурацию каскада нельзя проверить достоверно."
+        return 1
+    fi
+    cascade_config_valid "$f" || { core_err "Конфигурация Xray невалидна."; return 1; }
+    if [[ "$state" == enabled ]]; then
+        local proto; proto=$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade") | .protocol] | (if length == 0 then "-" else .[0] end)' "$f" 2>/dev/null || echo '-')
+        case "$proto" in
+            hysteria)
+                "$JQ_BIN" -e '
+                  ([.outbounds[] | select(.tag == "cascade")] | length == 1) and
+                  (.outbounds[] | select(.tag == "cascade") | .settings.version == 2) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.network == "hysteria") and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.security == "tls") and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.tlsSettings.serverName != null) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.hysteriaSettings.auth != null)
+                ' "$f" >/dev/null 2>&1 || { core_err "Hysteria2-каскад настроен некорректно."; return 1; } ;;
+            vless)
+                "$JQ_BIN" -e '
+                  ([.outbounds[] | select(.tag == "cascade")] | length == 1) and
+                  (.outbounds[] | select(.tag == "cascade") | .settings.address != null) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.security == "tls" or .streamSettings.security == "reality")
+                ' "$f" >/dev/null 2>&1 || { core_err "VLESS-каскад настроен некорректно."; return 1; } ;;
+            *) core_err "Неизвестный протокол каскада: $proto"; return 1 ;;
+        esac
+    fi
+    printf 'config=ok\n'
+    return 0
+}
+
+# Restart only Xray, and only after an explicit confirmation. The test seam
+# CASCADE_RESTART_ANS avoids interactive prompts in isolated tests.
+cascade_restart_if_confirmed() {
+    local ans="${CASCADE_RESTART_ANS:-}" t=0 x=0
+    if [[ -z "$ans" ]]; then
+        read -rp "Перезапустить Xray для применения каскада? [y/N]: " ans || ans=""
+    fi
+    if [[ "$ans" != y && "$ans" != Y ]]; then
+        printf 'restart=skipped\n'
+        return 0
+    fi
+    t=$(settings_get sel_tcp 2>/dev/null || echo 0)
+    x=$(settings_get sel_xhttp 2>/dev/null || echo 0)
+    if [[ "$t" != 1 && "$x" != 1 ]]; then
+        printf 'restart=not-needed (нет Xray-входов)\n'
+        return 0
+    fi
+    command -v systemctl >/dev/null 2>&1 || { core_err "systemctl не найден."; return 1; }
+    systemctl restart xray || { core_err "Не удалось перезапустить xray."; return 1; }
+    printf 'restart=xray\n'
     return 0
 }
 
@@ -1148,7 +1444,7 @@ available_menu_items() {
     local st="$1" sx="$2" sh="$3" sec="$4"
     printf '%s\n' mainuser newuser rmuser userlist sharelink
     if [[ "$st" == 1 || "$sx" == 1 ]]; then
-        printf '%s\n' setcascade unsetcascade routingmode disable_routing
+        printf '%s\n' setcascade unsetcascade cascadestatus cascadeenable cascadedisable cascadechange cascadeverify routingmode disable_routing
     fi
     printf '%s\n' renewgeo subscription setsubdomain xray-check fixcert xray-menu
     if [[ "$sec" == "reality" && ( "$st" == 1 || "$sx" == 1 ) ]]; then

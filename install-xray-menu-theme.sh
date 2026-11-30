@@ -88,6 +88,10 @@ while true; do
     if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
         add setcascade      'настроить каскад (proxy chaining)'
         add unsetcascade    'отключить каскад'
+        add cascadestatus   'состояние каскада'
+        add cascadeenable   'включить или изменить каскад'
+        add cascadedisable  'безопасное отключение каскада'
+        add cascadeverify   'проверка конфигурации каскада'
         if [[ "$SECURITY" == reality ]]; then
             add setmask      'изменить маскировку (SNI/shortId/fp)'
         fi

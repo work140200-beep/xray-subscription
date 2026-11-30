@@ -10,8 +10,9 @@ set -u
 INSTALLER_BUILD="2026-11-28-transport-selector"
 XRAY_VERSION="${XRAY_VERSION:-v26.11.9}"
 HY2_VERSION="${HY2_VERSION:-app/v2.14.0}"
-ROOT_DIR="/usr/local/etc/xray"
-BIN_DIR="/usr/local/bin"
+ROOT_DIR="${XRAY_ETC:-/usr/local/etc/xray}"
+BIN_DIR="${XRAY_BIN_DIR:-/usr/local/bin}"
+CONFIG_FILE="${XRAY_CONFIG_FILE:-$ROOT_DIR/config.json}"
 SUBS_DIR="$ROOT_DIR/subscriptions"
 SUBS_WEBROOT="/var/www/xray-subscriptions"
 ACME_WEBROOT="/var/www/xray-acme"
@@ -37,6 +38,157 @@ die() {
 note() { printf '%s\n' "$1"; }
 cleanup() { local f; for f in "${TMP_FILES[@]:-}"; do [[ -n "$f" ]] && rm -f "$f"; done; }
 trap cleanup EXIT
+
+# ═══ v8: главное меню — точка входа ═══════════════════════════════════════════
+# Мастер установки запускается ТОЛЬКО по явному выбору пункта 2 (или --install).
+# Проверка состояния безопасна: только чтение файлов, без systemctl и записи.
+main_menu_state() {
+    local state
+    state=$(server_state 2>/dev/null || printf 'unknown')
+    printf '%s' "$state"
+}
+
+main_menu() {
+    local choice state
+    while true; do
+        state=$(main_menu_state)
+        note ""
+        note "===== ГЛАВНОЕ МЕНЮ XRAY / HYSTERIA2 ====="
+        note "Состояние сервера: $state"
+        if [[ "$state" == installed ]]; then
+            note "Существующая конфигурация обнаружена — установщик не запускается сам."
+        elif [[ "$state" == clean ]]; then
+            note "Сервер не настроен — установка доступна отдельным пунктом."
+        else
+            note "Обнаружена частичная/нестандартная установка — автоматических исправлений нет."
+        fi
+        note "  1) Управление установленным сервером"
+        note "  2) Установка нового сервера"
+        note "  3) Добавление или изменение транспортов"
+        note "  4) Управление каскадом"
+        note "  5) Диагностика и проверка состояния"
+        note "  0) Выход"
+        read -rp 'Ваш выбор: ' choice || { note "Выход."; exit 0; }
+        case "$choice" in
+            1) manage_installed_server ;;
+            2) run_install_wizard ;;
+            3) change_transports_menu ;;
+            4) cascade_menu ;;
+            5) diagnostics_menu ;;
+            0) note "Выход."; exit 0 ;;
+            *) note "Неизвестный пункт." ;;
+        esac
+    done
+}
+
+manage_installed_server() {
+    local state choice
+    state=$(main_menu_state)
+    if [[ "$state" != installed && "$state" != partial ]]; then
+        note "Установленной конфигурации нет. Используйте пункт 2 главного меню."
+        return 0
+    fi
+    note ""
+    note "===== УПРАВЛЕНИЕ УСТАНОВЛЕННЫМ СЕРВЕРОМ ====="
+    note "$(installed_transports)"
+    service_status 2>/dev/null || true
+    note "  1) Открыть расширенное меню xray-menu"
+    note "  2) Управление каскадом"
+    note "  3) Запустить выбранные службы"
+    note "  4) Остановить выбранные службы"
+    note "  5) Состояние служб"
+    note "  0) Назад"
+    read -rp 'Ваш выбор: ' choice || return 0
+    case "$choice" in
+        1) if [[ -x "$BIN_DIR/xray-menu" ]]; then "$BIN_DIR/xray-menu"; else note "xray-menu не установлен."; fi ;;
+        2) cascade_menu ;;
+        3) start_selected_services || note "Не удалось запустить все службы." ;;
+        4) stop_selected_services || note "Не удалось остановить все службы." ;;
+        5) service_status 2>/dev/null || true ;;
+        0) return 0 ;;
+        *) note "Неизвестный пункт." ;;
+    esac
+}
+
+cascade_menu() {
+    local choice answer
+    while true; do
+        note ""
+        note "===== УПРАВЛЕНИЕ КАСКАДОМ ====="
+        cascade_info 2>/dev/null || note "Состояние каскада неизвестно."
+        note "  1) Показать состояние"
+        note "  2) Включить каскад"
+        note "  3) Отключить каскад (без переустановки транспортов)"
+        note "  4) Изменить параметры каскада"
+        note "  5) Проверить конфигурацию каскада"
+        note "  0) Назад"
+        read -rp 'Ваш выбор: ' choice || return 0
+        case "$choice" in
+            1) cascade_info 2>/dev/null || true ;;
+            2) read -rp "Ссылка каскада (vless:// или hysteria2://): " answer
+               cascade_enable_config "$answer" && cascade_restart_if_confirmed \
+                   || note "Включение каскада не выполнено." ;;
+            3) cascade_disable_config && cascade_restart_if_confirmed \
+                   || note "Отключение каскада не выполнено." ;;
+            4) read -rp "Новая ссылка каскада: " answer
+               cascade_enable_config "$answer" && cascade_restart_if_confirmed \
+                   || note "Изменение каскада не выполнено." ;;
+            5) cascade_verify 2>/dev/null || note "Проверка не прошла." ;;
+            0) return 0 ;;
+            *) note "Неизвестный пункт." ;;
+        esac
+    done
+}
+
+diagnostics_menu() {
+    note ""
+    note "===== ДИАГНОСТИКА ====="
+    note "Состояние: $(main_menu_state)"
+    note "$(installed_transports)"
+    service_status 2>/dev/null || true
+    cascade_info 2>/dev/null || note "Каскад: состояние неизвестно."
+    if [[ -f "$CONFIG_FILE" ]]; then
+        cascade_config_valid "$CONFIG_FILE" && note "Конфигурация Xray: валидна" \
+            || note "Конфигурация Xray: НЕ валидна"
+    else
+        note "Конфигурация Xray: отсутствует"
+    fi
+    if command -v xray >/dev/null 2>&1 && [[ -f "$CONFIG_FILE" ]]; then
+        xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 \
+            && note "xray run -test: OK" || note "xray run -test: FAIL"
+    fi
+}
+
+change_transports_menu() {
+    local state choice answer
+    state=$(main_menu_state)
+    if [[ "$state" != installed ]]; then
+        note "Нет установленной конфигурации — используйте пункт 2 главного меню."
+        return 0
+    fi
+    note "Текущие транспорты: $(installed_transports)"
+    note "1) VLESS TCP  2) VLESS XHTTP  3) Hysteria2  4) Все три  0) Отмена"
+    read -rp "Введите комбинацию: " choice || return 0
+    [[ "$choice" == 0 ]] && return 0
+    SEL_TCP=0; SEL_XHTTP=0; SEL_HY2=0
+    parse_transport_selection "$choice" || { note "Некорректный выбор."; return 1; }
+    read -rp "Применить изменения к конфигурации и службам? [y/N]: " answer
+    if [[ "$answer" != y && "$answer" != Y ]]; then
+        note "Изменения не применены."
+        return 0
+    fi
+    [[ -f "$CONFIG_FILE" ]] && cp -a "$CONFIG_FILE" "${CONFIG_FILE}.transport-backup.$(date +%Y%m%d%H%M%S)"
+    settings_set sel_tcp "$SEL_TCP"; settings_set sel_xhttp "$SEL_XHTTP"; settings_set sel_hy2 "$SEL_HY2"
+    load_settings_from_file
+    sync_all_services || { note "Не удалось пересобрать конфигурации."; return 1; }
+    if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
+        systemctl restart xray >/dev/null 2>&1 || note "Не удалось перезапустить xray."
+    fi
+    if [[ "$SEL_HY2" == 1 ]]; then
+        systemctl restart hysteria-server >/dev/null 2>&1 || note "Не удалось перезапустить hysteria-server."
+    fi
+    note "Транспорты обновлены."
+}
 
 # Called by die() before INSTALL_COMMITTED is set. Restores configs, commands,
 # systemd units, enable/disable state, nginx vhosts and symlinks. Never deletes
@@ -587,6 +739,99 @@ JQEOF
     return 0
 }
 
+# Parses hysteria2:// (also hy2://) upstream link. Sets the same CAS_* globals
+# as parse_cascade_link plus CAS_PROTO=hy2 / CAS_OBFS / CAS_OBFS_PASSWORD.
+# Hysteria2 is QUIC/UDP based and REQUIRES TLS; there is no REALITY variant.
+parse_hy2_cascade_link() {
+    local url="${1:-}" rest frag pair k v
+    declare -A vp=()
+    [[ "$url" == hysteria2://* || "$url" == hy2://* ]] || {
+        core_err "Это не hysteria2:// ссылка."; return 1;
+    }
+    rest="${url#*://}"
+    frag=""
+    if [[ "$rest" == *"#"* ]]; then
+        frag="${rest##*#}"; frag=$(uri_encode_decode "$frag")
+        rest="${rest%%#*}"
+    fi
+    local hostport="${rest%%\?*}" query=""
+    hostport="${hostport%/}"
+    [[ "$rest" == *"?"* ]] && query="${rest#*\?}"
+    [[ "$hostport" == *@* ]] || { core_err "В hysteria2-ссылке отсутствует auth перед @."; return 1; }
+    CAS_ID="${hostport%%@*}"
+    hostport="${hostport#*@}"
+    if [[ "$hostport" == \[* ]]; then
+        CAS_ADDRESS="${hostport%%]*}"; CAS_ADDRESS="${CAS_ADDRESS#[}"
+        CAS_PORT="${hostport##*]:}"
+    else
+        CAS_ADDRESS="${hostport%%:*}"; CAS_PORT="${hostport##*:}"
+    fi
+    [[ -n "$CAS_ID" ]] || { core_err "В ссылке отсутствует auth (пароль перед @)."; return 1; }
+    [[ -n "$CAS_ADDRESS" ]] || { core_err "В ссылке отсутствует адрес сервера."; return 1; }
+    [[ "$CAS_PORT" =~ ^[0-9]+$ ]] || { core_err "Не удалось определить порт в hysteria2-ссылке."; return 1; }
+    local IFS='&'
+    for pair in $query; do
+        k="${pair%%=*}"; v="${pair#*=}"
+        vp["$k"]="$(uri_encode_decode "$v")"
+    done
+    CAS_SNI="${vp[sni]:-}"
+    CAS_OBFS="${vp[obfs]:-}"
+    CAS_OBFS_PASSWORD="${vp[obfs-password]:-}"
+    CAS_NAME="${frag:-hy2-cascade}"
+    CAS_PROTO=hy2
+    [[ -n "$CAS_SNI" ]] || { core_err "Для Hysteria2 обязателен sni (TLS обязателен)."; return 1; }
+    if [[ -n "$CAS_OBFS" ]]; then
+        [[ "$CAS_OBFS" == salamander ]] || { core_err "Неподдерживаемый obfs='$CAS_OBFS' (ожидался salamander)."; return 1; }
+        [[ -n "$CAS_OBFS_PASSWORD" ]] || { core_err "Для obfs=salamander нужен obfs-password."; return 1; }
+    fi
+    return 0
+}
+
+# Applies a Hysteria2 upstream as Xray's hysteria outbound (version 2, QUIC
+# transport, TLS required). UDP masking is configured via finalmask.udp.
+apply_hy2_cascade_config() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" filter tmp
+    filter=$(cat <<'JQEOF'
+def mask:
+  (if $obfs == "salamander" then
+      {udp: [{type: "salamander", settings: {password: $obfspass}}]}
+   else {} end);
+.
+| .outbounds = (
+    ([.outbounds[]? | select(.tag != "cascade")] + [{
+      protocol: "hysteria", tag: "cascade",
+      settings: {version: 2, address: $address, port: $port},
+      streamSettings: {
+        network: "hysteria", security: "tls",
+        tlsSettings: {serverName: $sni, alpn: ["h3"]},
+        hysteriaSettings: {version: 2, auth: $auth, udpIdleTimeout: 60},
+        finalmask: mask
+      }
+    }])
+  )
+| .routing = (
+    .routing | .domainStrategy = "IPIfNonMatch" |
+    .rules = (
+      ([.rules[]? | select(.comment != "default-rule" and .comment != "cascade-default")]
+       + [{type: "field", network: "tcp,udp", outboundTag: "cascade", comment: "cascade-default"}])
+    )
+  )
+JQEOF
+)
+    tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" \
+        --arg address "$CAS_ADDRESS" --argjson port "$CAS_PORT" --arg auth "$CAS_ID" \
+        --arg sni "$CAS_SNI" --arg obfs "$CAS_OBFS" --arg obfspass "$CAS_OBFS_PASSWORD" \
+        "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
 # Removes cascade and restores the default direct rule, keeping all exceptions.
 unset_cascade_config() {
     local filter
@@ -637,6 +882,209 @@ disable_routing_config() {
     "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
     chmod 640 "$tmp" 2>/dev/null || true
     mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# ── Server state and safe cascade management (v8) ───────────────────────────
+# Read-only. Never starts the installer, never writes, never touches certs.
+server_state() {
+    local cfg="${CONFIG_FILE:-$XRAY_ETC/config.json}" found=""
+    local settings="${SETTINGS:-$XRAY_ETC/.settings}"
+    local hy="${HY2_CONFIG_FILE:-$HY2_ETC/config.yaml}"
+    [[ -f "$cfg" ]] && found="${found:+$found,}config"
+    [[ -f "$settings" ]] && found="${found:+$found,}settings"
+    [[ -f "$hy" ]] && found="${found:+$found,}hysteria"
+    [[ -z "$found" ]] && { printf 'clean\n'; return 0; }
+    if [[ -f "$cfg" ]] && ! "$JQ_BIN" -e . "$cfg" >/dev/null 2>&1; then
+        printf 'partial\n'
+        return 0
+    fi
+    printf 'installed\n'
+    return 0
+}
+
+installed_transports() {
+    local t=0 x=0 h=0
+    if declare -F settings_get >/dev/null 2>&1; then
+        t=$(settings_get sel_tcp 2>/dev/null || echo 0)
+        x=$(settings_get sel_xhttp 2>/dev/null || echo 0)
+        h=$(settings_get sel_hy2 2>/dev/null || echo 0)
+    else
+        local s="${SETTINGS:-$XRAY_ETC/.settings}"
+        t=$(awk -F': ' '$1=="sel_tcp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+        x=$(awk -F': ' '$1=="sel_xhttp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+        h=$(awk -F': ' '$1=="sel_hy2"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+    fi
+    printf 'tcp=%s xhttp=%s hy2=%s\n' "${t:-0}" "${x:-0}" "${h:-0}"
+}
+
+# A config is usable for cascade edits only when JSON parses, arrays exist,
+# tags are unique, and every rule points at an existing outbound.
+cascade_config_valid() {
+    local f="${1:-${CONFIG_FILE:-$XRAY_ETC/config.json}}"
+    [[ -f "$f" ]] || return 1
+    "$JQ_BIN" -e '
+      (.outbounds | type == "array") and
+      (.routing.rules | type == "array") and
+      (([.outbounds[].tag] | unique | length) == ([.outbounds[]] | length)) and
+      (([.routing.rules[]? | .outboundTag] - [.outbounds[].tag]
+        | map(select(. != null and . != "")) | length) == 0)
+    ' "$f" >/dev/null 2>&1
+}
+
+# Prints: enabled | dormant | disabled | unknown. Unknown never leads to a write.
+cascade_state() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" n used
+    if [[ ! -f "$f" ]] || ! cascade_config_valid "$f"; then
+        printf 'unknown\n'; return 1
+    fi
+    n=$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade")] | length' "$f" 2>/dev/null || echo 0)
+    used=$("$JQ_BIN" -r '[.routing.rules[]? | select(.outboundTag == "cascade")] | length' "$f" 2>/dev/null || echo 0)
+    if (( n > 1 )); then printf 'unknown\n'; return 1; fi
+    if (( used > 0 )); then
+        printf 'enabled\n'; return 0
+    fi
+    if (( n > 0 )); then
+        printf 'dormant\n'; return 0
+    fi
+    printf 'disabled\n'; return 0
+}
+
+cascade_info() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state
+    state=$(cascade_state 2>/dev/null)
+    printf 'state=%s\n' "$state"
+    if [[ -f "$f" ]] && cascade_config_valid "$f"; then
+        printf 'protocol=%s\n' "$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade") | .protocol] | (if length == 0 then "-" else .[0] end)' "$f" 2>/dev/null || echo '-')"
+        printf 'default_rule=%s\n' "$("$JQ_BIN" -r '[.routing.rules[]? | select(.comment == "default-rule" or .comment == "cascade-default") | .outboundTag] | (if length == 0 then "-" else join(",") end)' "$f" 2>/dev/null || echo '-')"
+    else
+        printf 'protocol=-\ndefault_rule=-\n'
+    fi
+}
+
+cascade_backup() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" dest
+    [[ -f "$f" ]] || return 1
+    dest="${f}.cascade-backup.$(date +%Y%m%d%H%M%S)"
+    cp -a "$f" "$dest" >/dev/null 2>&1 || return 1
+    printf 'backup=%s\n' "$dest"
+}
+
+# Disable routing through cascade, keep the outbound (so it can be enabled
+# again) and keep every other transport, certificate and routing exception.
+# Idempotent: an already disabled config is NOT rewritten.
+cascade_disable_config() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state tmp direct
+    state=$(cascade_state 2>/dev/null)
+    [[ "$state" != unknown ]] || { core_err "Состояние каскада не определено — конфигурация не изменяется."; return 1; }
+    direct=$("$JQ_BIN" -r 'any(.routing.rules[]?; .comment == "default-rule" and .outboundTag == "direct")' "$f" 2>/dev/null || echo false)
+    if [[ "$state" == disabled && "$direct" == true ]]; then
+        printf 'no-op: каскад уже отключён, конфигурация не изменена\n'
+        return 0
+    fi
+    if [[ "$state" == dormant && "$direct" == true ]]; then
+        printf 'no-op: каскад не используется в маршрутизации, конфигурация не изменена\n'
+        return 0
+    fi
+    cascade_backup >/dev/null || { core_err "Не удалось создать резервную копию конфигурации."; return 1; }
+    tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" '
+      .routing.rules = (
+        [.routing.rules[]? | select(.comment != "cascade-default" and .comment != "default-rule")]
+        + [{type: "field", network: "tcp,udp", outboundTag: "direct", comment: "default-rule"}]
+      )
+    ' "$f" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    if ! cascade_config_valid "$tmp"; then
+        core_err "Итоговая конфигурация не прошла проверку — исходный файл сохранён."
+        rm -f "$tmp"; return 1
+    fi
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    printf 'cascade disabled: default=direct, outbound сохранён для повторного включения\n'
+    return 0
+}
+
+# Enable/replace cascade from a link. Backup + validation before any change.
+cascade_enable_config() {
+    local url="${1:-}" f="${CONFIG_FILE:-$XRAY_ETC/config.json}" tmp
+    [[ -n "$url" ]] || { core_err "Пустая ссылка каскада."; return 1; }
+    [[ -f "$f" ]] || { core_err "Нет конфигурации Xray — сначала установите сервер."; return 1; }
+    local bk; bk=$(cascade_backup) || { core_err "Не удалось создать резервную копию конфигурации."; return 1; }
+    bk="${bk#backup=}"
+    case "$url" in
+        vless://*) parse_cascade_link "$url" || return 1; apply_cascade_config || return 1 ;;
+        hysteria2://*|hy2://*) parse_hy2_cascade_link "$url" || return 1; apply_hy2_cascade_config || return 1 ;;
+        *) core_err "Неподдерживаемая ссылка каскада."; return 1 ;;
+    esac
+    if ! cascade_config_valid "$f"; then
+        cp -a "$bk" "$f" >/dev/null 2>&1 || true
+        core_err "Итоговая конфигурация не прошла проверку — исходный файл восстановлен из резервной копии."
+        return 1
+    fi
+    if [[ -n "${SETTINGS:-}" && -f "$SETTINGS" ]] && declare -F settings_set >/dev/null 2>&1; then
+        settings_set cascade_uri "$url" || true
+    fi
+    printf 'cascade enabled\n'
+    return 0
+}
+
+cascade_verify() {
+    local f="${CONFIG_FILE:-$XRAY_ETC/config.json}" state
+    state=$(cascade_state 2>/dev/null)
+    printf 'state=%s\n' "$state"
+    if [[ "$state" == unknown ]]; then
+        core_err "Конфигурацию каскада нельзя проверить достоверно."
+        return 1
+    fi
+    cascade_config_valid "$f" || { core_err "Конфигурация Xray невалидна."; return 1; }
+    if [[ "$state" == enabled ]]; then
+        local proto; proto=$("$JQ_BIN" -r '[.outbounds[]? | select(.tag == "cascade") | .protocol] | (if length == 0 then "-" else .[0] end)' "$f" 2>/dev/null || echo '-')
+        case "$proto" in
+            hysteria)
+                "$JQ_BIN" -e '
+                  ([.outbounds[] | select(.tag == "cascade")] | length == 1) and
+                  (.outbounds[] | select(.tag == "cascade") | .settings.version == 2) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.network == "hysteria") and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.security == "tls") and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.tlsSettings.serverName != null) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.hysteriaSettings.auth != null)
+                ' "$f" >/dev/null 2>&1 || { core_err "Hysteria2-каскад настроен некорректно."; return 1; } ;;
+            vless)
+                "$JQ_BIN" -e '
+                  ([.outbounds[] | select(.tag == "cascade")] | length == 1) and
+                  (.outbounds[] | select(.tag == "cascade") | .settings.address != null) and
+                  (.outbounds[] | select(.tag == "cascade") | .streamSettings.security == "tls" or .streamSettings.security == "reality")
+                ' "$f" >/dev/null 2>&1 || { core_err "VLESS-каскад настроен некорректно."; return 1; } ;;
+            *) core_err "Неизвестный протокол каскада: $proto"; return 1 ;;
+        esac
+    fi
+    printf 'config=ok\n'
+    return 0
+}
+
+# Restart only Xray, and only after an explicit confirmation. The test seam
+# CASCADE_RESTART_ANS avoids interactive prompts in isolated tests.
+cascade_restart_if_confirmed() {
+    local ans="${CASCADE_RESTART_ANS:-}" t=0 x=0
+    if [[ -z "$ans" ]]; then
+        read -rp "Перезапустить Xray для применения каскада? [y/N]: " ans || ans=""
+    fi
+    if [[ "$ans" != y && "$ans" != Y ]]; then
+        printf 'restart=skipped\n'
+        return 0
+    fi
+    t=$(settings_get sel_tcp 2>/dev/null || echo 0)
+    x=$(settings_get sel_xhttp 2>/dev/null || echo 0)
+    if [[ "$t" != 1 && "$x" != 1 ]]; then
+        printf 'restart=not-needed (нет Xray-входов)\n'
+        return 0
+    fi
+    command -v systemctl >/dev/null 2>&1 || { core_err "systemctl не найден."; return 1; }
+    systemctl restart xray || { core_err "Не удалось перезапустить xray."; return 1; }
+    printf 'restart=xray\n'
     return 0
 }
 
@@ -1259,7 +1707,7 @@ available_menu_items() {
     local st="$1" sx="$2" sh="$3" sec="$4"
     printf '%s\n' mainuser newuser rmuser userlist sharelink
     if [[ "$st" == 1 || "$sx" == 1 ]]; then
-        printf '%s\n' setcascade unsetcascade routingmode disable_routing
+        printf '%s\n' setcascade unsetcascade cascadestatus cascadeenable cascadedisable cascadechange cascadeverify routingmode disable_routing
     fi
     printf '%s\n' renewgeo subscription setsubdomain xray-check fixcert xray-menu
     if [[ "$sec" == "reality" && ( "$st" == 1 || "$sx" == 1 ) ]]; then
@@ -1918,6 +2366,7 @@ backup_existing() {
     return 0
 }
 
+run_install_wizard() {
 # =============================================================================
 # ШАГ 1. root и ОС
 # =============================================================================
@@ -2488,6 +2937,21 @@ case "$cmd" in
     cp "$CONFIG_FILE" "${CONFIG_FILE}.backup.$(date +%s)"
     unset_cascade_config || die "Не удалось отключить каскад."
     restart_xray ;;
+  cascadestatus)
+    cascade_info || die "Не удалось определить состояние каскада." ;;
+  cascadedisable)
+    cascade_disable_config || die "Безопасное отключение каскада не выполнено."
+    cascade_restart_if_confirmed || die "Ошибка перезапуска служб." ;;
+  cascadeenable)
+    read -rp "Ссылка каскада (vless:// или hysteria2://): " url
+    cascade_enable_config "$url" || die "Не удалось включить каскад."
+    cascade_restart_if_confirmed || die "Ошибка перезапуска служб." ;;
+  cascadechange)
+    read -rp "Новая ссылка каскада: " url
+    cascade_enable_config "$url" || die "Не удалось изменить каскад."
+    cascade_restart_if_confirmed || die "Ошибка перезапуска служб." ;;
+  cascadeverify)
+    cascade_verify || die "Проверка конфигурации каскада не прошла." ;;
   routingmode)
     [[ -f "$CONFIG_FILE" ]] || die "Нет конфигурации Xray."
     cp "$CONFIG_FILE" "${CONFIG_FILE}.backup.$(date +%s)"
@@ -2835,6 +3299,10 @@ while true; do
     if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
         add setcascade      'настроить каскад (proxy chaining)'
         add unsetcascade    'отключить каскад'
+        add cascadestatus   'состояние каскада'
+        add cascadeenable   'включить или изменить каскад'
+        add cascadedisable  'безопасное отключение каскада'
+        add cascadeverify   'проверка конфигурации каскада'
         if [[ "$SECURITY" == reality ]]; then
             add setmask      'изменить маскировку (SNI/shortId/fp)'
         fi
@@ -3052,3 +3520,11 @@ if [[ -t 0 ]]; then
     [[ "$ans" == "y" || "$ans" == "Y" ]] && exec "$BIN_DIR/xray-menu"
 fi
 printf 'Подсказка: %s/help. Меню: xray-menu\n' "$HOME"
+}
+
+if [[ "${1:-}" == "--install" ]]; then
+    shift
+    run_install_wizard "$@"
+else
+    main_menu "$@"
+fi

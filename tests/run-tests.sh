@@ -2222,8 +2222,197 @@ EOF
     rm -rf "$d"
 }
 # ─────────────────────────── dispatcher ─────────────────────────────────────
+# ─────────────────── SLICE 47: v8 main menu and safe cascade ────────────────
+slice_v8_main_menu() {
+    hdr "SLICE 47 — v8: main menu first, safe cascade disable"
+    local d; d=$(tmp_dir)
+    local stub="$d/stub"; mkdir -p "$stub"
+    cat > "$stub/systemctl" <<'EOF'
+#!/bin/sh
+[ "$1" = is-active ] && printf 'inactive\n'
+exit 0
+EOF
+    chmod +x "$stub/systemctl"
+    local sp; sp=$(shell_path "$stub")
+
+    # Runs the real entry point in an isolated tree. No wizard is started.
+    run_menu() {
+        local dir="$1" input="$2"
+        ( cd "$dir" && printf '%b' "$input" | env PATH="$sp:$PATH" TMPDIR="$d" \
+            XRAY_ETC="$dir/etc" XRAY_BIN_DIR="$dir/bin" \
+            XRAY_CONFIG_FILE="$dir/etc/config.json" \
+            XRAY_SETTINGS="$dir/etc/.settings" \
+            HY2_CONFIG_FILE="$dir/etc/hysteria.yaml" \
+            bash "$ROOT/xray-manager-subscription.sh" ) 2>&1
+    }
+    make_case() {
+        local dir="$1" settings="$2" config="$3"
+        mkdir -p "$dir/etc" "$dir/bin"
+        printf '%b' "$settings" > "$dir/etc/.settings"
+        printf '%s\n' "$config" > "$dir/etc/config.json"
+    }
+    local base_cfg='{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","outboundTag":"direct","comment":"default-rule"}]},"inbounds":[]}'
+
+    local clean="$d/clean"; mkdir -p "$clean/etc" "$clean/bin"
+    local out; out=$(run_menu "$clean" '0\n'); local rc=$?
+    assert_true "v8: clean server exits from main menu" "$rc" "$out"
+    assert_contains "v8: main menu is first screen" 'ГЛАВНОЕ МЕНЮ' "$out"
+    assert_not_contains "v8: clean server does not start wizard" 'Введите комбинацию (например 1,3 или 4)' "$out"
+    assert_contains "v8: clean state detected" 'Состояние сервера: clean' "$out"
+
+    local vless="$d/vless"
+    make_case "$vless" 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\n' "$base_cfg"
+    out=$(run_menu "$vless" '1\n5\n0\n')
+    assert_contains "v8: installed VLESS opens management" 'УПРАВЛЕНИЕ УСТАНОВЛЕННЫМ СЕРВЕРОМ' "$out"
+    assert_contains "v8: installed VLESS transport shown" 'tcp=1' "$out"
+    assert_not_contains "v8: installed VLESS does not reinstall" '===== Выбор транспортов =====' "$out"
+
+    local hy2="$d/hy2"
+    make_case "$hy2" 'sel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 1\n' "$base_cfg"
+    : > "$hy2/etc/hysteria.yaml"
+    out=$(run_menu "$hy2" '1\n5\n0\n')
+    assert_contains "v8: installed Hysteria2 opens management" 'УПРАВЛЕНИЕ УСТАНОВЛЕННЫМ СЕРВЕРОМ' "$out"
+    assert_contains "v8: installed Hysteria2 transport shown" 'hy2=1' "$out"
+    assert_not_contains "v8: installed Hysteria2 does not reinstall" '===== Выбор транспортов =====' "$out"
+
+    local multi="$d/multi"
+    make_case "$multi" 'sel_tcp: 1\nsel_xhttp: 1\nsel_hy2: 1\n' "$base_cfg"
+    out=$(run_menu "$multi" '1\n5\n0\n')
+    assert_contains "v8: multiple transports shown" 'tcp=1 xhttp=1 hy2=1' "$out"
+    assert_not_contains "v8: multiple transports do not reinstall" '===== Выбор транспортов =====' "$out"
+
+    local casc="$d/cascade"
+    make_case "$casc" 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\n' \
+      '{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"},{"tag":"cascade","protocol":"vless","settings":{"address":"vpn.example.com","port":443,"id":"x"}}],"routing":{"rules":[{"type":"field","outboundTag":"block","domain":["geosite:category-ads-all"]},{"type":"field","network":"tcp,udp","outboundTag":"cascade","comment":"cascade-default"}]},"inbounds":[]}'
+    local cfg="$casc/etc/config.json" before after
+    before=$(sha256sum "$cfg" | cut -d' ' -f1)
+    out=$(run_menu "$casc" '4\n3\n\n0\n')
+    after=$(sha256sum "$cfg" | cut -d' ' -f1)
+    assert_false "v8: cascade disable changed config" "$([[ "$before" == "$after" ]] && echo 0 || echo 1)"
+    assert_contains "v8: cascade disabled through menu" 'cascade disabled: default=direct' "$out"
+    assert_true "v8: direct route restored" \
+        "$(jq -e 'any(.routing.rules[]?; .comment == "default-rule" and .outboundTag == "direct")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: cascade outbound preserved" \
+        "$(jq -e 'any(.outbounds[]?; .tag == "cascade")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_contains "v8: transports preserved" 'sel_tcp: 1' "$(cat "$casc/etc/.settings")"
+    assert_not_contains "v8: cascade disable did not start installer" '===== Выбор транспортов =====' "$out"
+    local snap; snap=$(cat "$cfg")
+    out=$(run_menu "$casc" '4\n3\n\n0\n')
+    assert_eq "v8: second disable is idempotent" "$snap" "$(cat "$cfg")"
+    assert_contains "v8: idempotent no-op reported" 'no-op' "$out"
+
+    local bad="$d/bad"
+    mkdir -p "$bad/etc" "$bad/bin"
+    printf '%s\n' '{ this is not json' > "$bad/etc/config.json"
+    printf 'sel_tcp: 1\n' > "$bad/etc/.settings"
+    before=$(sha256sum "$bad/etc/config.json" | cut -d' ' -f1)
+    out=$(run_menu "$bad" '4\n3\n\n0\n')
+    after=$(sha256sum "$bad/etc/config.json" | cut -d' ' -f1)
+    assert_eq "v8: invalid config is not overwritten" "$before" "$after"
+    assert_contains "v8: unknown state explained" 'не определено' "$out"
+    rm -rf "$d"
+}
+
+# ─────────────────── SLICE 48: v8 Hysteria2 upstream cascade ────────────────
+slice_v8_hy2_cascade() {
+    hdr "SLICE 48 — v8: Hysteria2 upstream cascade (enable/disable/verify)"
+    local d; d=$(tmp_dir)
+    local cfg="$d/config.json" settings="$d/.settings" cert="$d/cert.pem"
+    printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 1\n' > "$settings"
+    printf 'TEST-CERT\n' > "$cert"
+    local cert_before; cert_before=$(sha256sum "$cert" | cut -d' ' -f1)
+    local base='{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","outboundTag":"block","domain":["geosite:category-ads-all"]},{"type":"field","network":"tcp,udp","outboundTag":"direct","comment":"default-rule"}]},"inbounds":[{"tag":"vless-tcp","protocol":"vless","port":443}]}'
+    printf '%s\n' "$base" > "$cfg"
+
+    local link='hysteria2://authsecret@hv.example.com:443/?sni=hv.example.com&obfs=salamander&obfs-password=obfspass#upstream'
+    CAS_ID=""; CAS_ADDRESS=""; CAS_PORT=""; CAS_SNI=""; CAS_OBFS=""; CAS_OBFS_PASSWORD=""; CAS_PROTO=""
+    parse_hy2_cascade_link "$link" >/dev/null 2>&1
+    assert_true "v8: hy2 link parses" "$?"
+    assert_eq "v8: hy2 auth parsed" 'authsecret' "$CAS_ID"
+    assert_eq "v8: hy2 address parsed" 'hv.example.com' "$CAS_ADDRESS"
+    assert_eq "v8: hy2 port parsed" '443' "$CAS_PORT"
+    assert_eq "v8: hy2 sni parsed" 'hv.example.com' "$CAS_SNI"
+    assert_eq "v8: hy2 obfs parsed" 'salamander' "$CAS_OBFS"
+    assert_eq "v8: hy2 obfs password parsed" 'obfspass' "$CAS_OBFS_PASSWORD"
+    assert_eq "v8: hy2 protocol tagged" 'hy2' "$CAS_PROTO"
+    assert_false "v8: hy2 link without auth rejected" \
+        "$(parse_hy2_cascade_link 'hysteria2://hv.example.com:443/?sni=hv.example.com' >/dev/null 2>&1; echo $?)"
+    assert_false "v8: hy2 link without sni rejected" \
+        "$(parse_hy2_cascade_link 'hysteria2://a@hv.example.com:443/' >/dev/null 2>&1; echo $?)"
+    assert_false "v8: hy2 unsupported obfs rejected" \
+        "$(parse_hy2_cascade_link 'hysteria2://a@hv.example.com:443/?sni=hv.example.com&obfs=weird' >/dev/null 2>&1; echo $?)"
+
+    local before; before=$(sha256sum "$cfg" | cut -d' ' -f1)
+    assert_true "v8: hy2 cascade enabled" "$(CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" cascade_enable_config "$link" >/dev/null 2>&1; echo $?)"
+    assert_false "v8: hy2 enable changed config" "$([[ "$before" == "$(sha256sum "$cfg" | cut -d' ' -f1)" ]] && echo 0 || echo 1)"
+    assert_true "v8: hy2 outbound protocol" \
+        "$(jq -e 'any(.outbounds[]?; .tag == "cascade" and .protocol == "hysteria")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 settings version 2" \
+        "$(jq -e '.outbounds[] | select(.tag == "cascade") | .settings.version == 2 and .settings.address == "hv.example.com" and .settings.port == 443' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 uses QUIC transport + TLS" \
+        "$(jq -e '.outbounds[] | select(.tag == "cascade") | .streamSettings.network == "hysteria" and .streamSettings.security == "tls"' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 TLS SNI and h3 ALPN" \
+        "$(jq -e '.outbounds[] | select(.tag == "cascade") | .streamSettings.tlsSettings.serverName == "hv.example.com" and (.streamSettings.tlsSettings.alpn | index("h3") != null)' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 auth in hysteriaSettings" \
+        "$(jq -e '.outbounds[] | select(.tag == "cascade") | .streamSettings.hysteriaSettings.auth == "authsecret" and .streamSettings.hysteriaSettings.version == 2' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 salamander UDP mask" \
+        "$(jq -e '.outbounds[] | select(.tag == "cascade") | .streamSettings.finalmask.udp[] | select(.type == "salamander") | .settings.password == "obfspass"' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 route goes through cascade" \
+        "$(jq -e 'any(.routing.rules[]?; .comment == "cascade-default" and .outboundTag == "cascade")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 cascade verify passes" "$(CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" cascade_verify >/dev/null 2>&1; echo $?)"
+    assert_eq "v8: state enabled after hy2 enable" 'enabled' "$(CONFIG_FILE="$cfg" cascade_state 2>/dev/null)"
+
+    # Disable: only routing changes, outbound and independent services stay.
+    local stub="$d/stub" syslog="$d/syscall.log"; mkdir -p "$stub"
+    cat > "$stub/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$syslog"
+exit 0
+EOF
+    chmod +x "$stub/systemctl"
+    : > "$syslog"
+    local out; out=$(CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" PATH="$(shell_path "$stub"):$PATH" \
+        CASCADE_RESTART_ANS=n cascade_disable_config 2>&1)
+    assert_true "v8: hy2 cascade disabled" "$?"
+    assert_contains "v8: hy2 disable message" 'cascade disabled: default=direct' "$out"
+    assert_true "v8: hy2 disable restored direct route" \
+        "$(jq -e 'any(.routing.rules[]?; .comment == "default-rule" and .outboundTag == "direct")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_false "v8: hy2 disable left cascade-default rule" \
+        "$(jq -e 'any(.routing.rules[]?; .comment == "cascade-default")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 disable kept the outbound" \
+        "$(jq -e 'any(.outbounds[]?; .tag == "cascade" and .protocol == "hysteria")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 disable kept xray inbound" \
+        "$(jq -e 'any(.inbounds[]?; .tag == "vless-tcp")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_true "v8: hy2 disable kept ads block rule" \
+        "$(jq -e 'any(.routing.rules[]?; .outboundTag == "block")' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_eq "v8: hy2 disable did not touch cert" "$cert_before" "$(sha256sum "$cert" | cut -d' ' -f1)"
+    assert_contains "v8: hy2 transports untouched" 'sel_hy2: 1' "$(cat "$settings")"
+    assert_eq "v8: no restart without confirmation" '0' "$(grep -c 'restart xray' "$syslog" 2>/dev/null || true)"
+
+    local snap; snap=$(cat "$cfg")
+    out=$(CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" cascade_disable_config 2>&1)
+    assert_eq "v8: second hy2 disable is idempotent" "$snap" "$(cat "$cfg")"
+    assert_contains "v8: hy2 idempotent no-op" 'no-op' "$out"
+
+    : > "$syslog"
+    CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" PATH="$(shell_path "$stub"):$PATH" \
+        CASCADE_RESTART_ANS=y cascade_restart_if_confirmed >/dev/null 2>&1 || true
+    assert_contains "v8: restart only after confirmation" 'restart xray' "$(cat "$syslog")"
+    printf 'sel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 1\n' > "$settings"
+    : > "$syslog"
+    CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" PATH="$(shell_path "$stub"):$PATH" \
+        CASCADE_RESTART_ANS=y cascade_restart_if_confirmed > /dev/null 2>&1 || true
+    assert_eq "v8: no restart when there are no Xray inbounds" '0' "$(grep -c 'restart xray' "$syslog" 2>/dev/null || true)"
+
+    printf '{ broken\n' > "$cfg"
+    before=$(sha256sum "$cfg" | cut -d' ' -f1)
+    assert_false "v8: broken config refuses disable" "$(CONFIG_FILE="$cfg" SETTINGS_FILE="$settings" cascade_disable_config >/dev/null 2>&1; echo $?)"
+    assert_eq "v8: broken config not overwritten" "$before" "$(sha256sum "$cfg" | cut -d' ' -f1)"
+    rm -rf "$d"
+}
+
 case "$SLICE" in
-    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle ;;
+    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade ;;
     selection) slice_selection ;;
     users)    slice_users ;;
     config)   slice_config ;;
@@ -2270,6 +2459,8 @@ case "$SLICE" in
     v2ports2) slice_v2_port_owner ;;
     v2rollback) slice_v2_rollback_manifest ;;
     v2subsolve) slice_v2_subs_url_resolve ;;
+    v8menu)   slice_v8_main_menu ;;
+    v8hy2)    slice_v8_hy2_cascade ;;
     *) echo "unknown slice: $SLICE" >&2; exit 2 ;;
 esac
 

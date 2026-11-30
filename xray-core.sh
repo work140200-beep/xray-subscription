@@ -825,6 +825,63 @@ cascade_restart_if_confirmed() {
     return 0
 }
 
+# ── Hiddify profile title (HTTP header only) ─────────────────────────────────
+# The token stays a random secret and the Base64 body is never modified.
+PROFILE_TITLE="xray-subscription"
+subs_profile_title() { printf '%s' "$PROFILE_TITLE"; }
+
+# Adds Profile-Title only to the installer-managed subscription vhost and only
+# inside its /sub/ location. Foreign web servers are never touched.
+ensure_subs_profile_header() {
+    local site="${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}"
+    local tmp backup
+    [[ -f "$site" ]] || return 0
+    grep -q 'location /sub/' "$site" || return 0
+    if grep -q 'Profile-Title' "$site"; then
+        return 0
+    fi
+    backup="${site}.profile-title.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "$site" "$backup" >/dev/null 2>&1 || return 1
+    tmp=$(mktemp) || return 1
+    if ! awk '
+        /location \/sub\// {
+            if (index($0, "{") > 0) {
+                pos = index($0, "{")
+                print substr($0, 1, pos) " add_header Profile-Title \"xray-subscription\" always;" substr($0, pos + 1)
+                added = 1
+                next
+            }
+            inloc = 1
+            print
+            next
+        }
+        inloc && /\{/ && !added {
+            print
+            print "      add_header Profile-Title \"xray-subscription\" always;"
+            added = 1
+            next
+        }
+        { print }
+        END { if (!added) exit 3 }
+    ' "$site" > "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    if ! grep -q 'add_header Profile-Title "xray-subscription" always;' "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
+    if have nginx; then
+        if ! nginx -t >/dev/null 2>&1; then
+            cp -a "$backup" "$site" >/dev/null 2>&1 || true
+            core_err "nginx -t провалился — Profile-Title не применён, vhost восстановлен."
+            return 1
+        fi
+        systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
+    fi
+    printf 'Profile-Title: %s\n' "$PROFILE_TITLE"
+    return 0
+}
+
 # ── Let's Encrypt rules ──────────────────────────────────────────────────────
 # Prints an ACME HTTP-01 webroot command. Real email mandatory; no unsafe flag.
 certbot_certonly_cmd() {

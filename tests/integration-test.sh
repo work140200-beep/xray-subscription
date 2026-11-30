@@ -309,8 +309,8 @@ assert_eq "sub remove-client count" "1" "$(jq '.clients|length' "$ETC/subscripti
 out=$(run_ctl subscription refresh-all 2>&1)
 out=$(run_ctl subscription delete "$token" 2>&1)
 assert_eq "sub delete file" "no" "$([[ -f "$ETC/subscriptions/$token" ]] && echo yes || echo no)"
-# interactive submenu: create, refresh, exit
-out=$(printf '1\n44444444-4444-4444-8444-444444444444\ncarol@example.com\n0\n' | run_ctl subscription 2>&1)
+# interactive submenu: pick user 1 by name, create, exit
+out=$(printf '1\n1\n0\n' | run_ctl subscription 2>&1)
 assert_contains "sub interactive menu" "Управление подписками" "$out"
 assert_contains "sub interactive create" "Подписка:" "$out"
 
@@ -704,6 +704,106 @@ assert_eq "G: no hook side effects" "0" "$(wc -l < "$SCRATCH/ew-hook.log" 2>/dev
 assert_eq "G: no service reload" "0" "$(wc -l < "$SCRATCH/ew-syscall.log" 2>/dev/null | tr -d ' ')"
 assert_eq "G: subscription domain saved" "subs.example.com" "$(cat "$ETC/subscription-domain" 2>/dev/null)"
 sed -i 's/^cert_manager: .*/cert_manager: installer/' "$SETTINGS_FILE"
+
+# ── v9: subscription UI picks users by name, Hiddify profile title ──────────
+printf '\n=== subscription interactive user picker ===\n'
+mkdir -p "$ETC/subscriptions" "$WEB"
+SUBS_TEST_USERS="$ETC/users.json"
+jq -n '{
+  clients: [
+    {email:"main", uuid:"11111111-1111-4111-8111-111111111111", status:"active"},
+    {email:"user1", uuid:"22222222-2222-4222-8222-222222222222", status:"active"},
+    {email:"user2", uuid:"33333333-3333-4333-8333-333333333333", status:"active"}
+  ]
+}' > "$SUBS_TEST_USERS"
+printf 'sub.example.com\n' > "$ETC/subscription-domain"
+users_hash_before=$(sha256sum "$SUBS_TEST_USERS" | cut -d' ' -f1)
+
+# Backward-compatible CLI: explicit UUID and token still work.
+cli_out=$(run_ctl subscription create "11111111-1111-4111-8111-111111111111" "main" 2>&1)
+assert_contains "sub: legacy create CLI works" "https://sub.example.com" "$cli_out"
+first_sub=$(find "$ETC/subscriptions" -type f | sort | head -1)
+first_token=$(jq -r '.token' "$first_sub")
+main_uuid_before=$(jq -r '.clients[] | select(.name == "main") | .uuid' "$first_sub")
+
+# Interactive create: choose user2 by NUMBER, never type a UUID.
+out=$(printf '1\n3\n' | run_ctl subscription 2>&1)
+assert_contains "sub: user picker shown" 'ВЫБОР ПОЛЬЗОВАТЕЛЯ' "$out"
+assert_contains "sub: user names listed" '3) user2' "$out"
+assert_contains "sub: user2 subscription created" 'Подписка:' "$out"
+assert_not_contains "sub: create never asks UUID" 'UUID клиента' "$out"
+new_sub=""
+for f in "$ETC/subscriptions"/*; do
+    [[ -f "$f" ]] || continue
+    if jq -e 'any(.clients[]?; .name == "user2")' "$f" >/dev/null 2>&1; then new_sub="$f"; fi
+done
+assert_true "sub: new subscription has user2" "$([[ -n "$new_sub" ]] && echo 0 || echo 1)"
+assert_eq "sub: uuid came from users.json" "33333333-3333-4333-8333-333333333333" \
+    "$(jq -r '.clients[] | select(.name == "user2") | .uuid' "$new_sub" 2>/dev/null)"
+
+# Picker indices follow the same glob order as choose_subscription().
+new_token=$(jq -r '.token' "$new_sub")
+ordered=(); first_idx=0; new_idx=0; n=0
+for f in "$ETC/subscriptions"/*; do
+    [[ -f "$f" ]] || continue
+    t=$(jq -r '.token' "$f"); t="${t%$'\r'}"
+    ordered+=("$t"); n=$((n+1))
+    [[ "$t" == "$first_token" ]] && first_idx=$n
+    [[ "$t" == "$new_token" ]] && new_idx=$n
+done
+assert_true "sub: both subscriptions indexed" "$([[ "$first_idx" -gt 0 && "$new_idx" -gt 0 ]] && echo 0 || echo 1)"
+
+# Interactive add-client: pick the original subscription and user1 by number.
+out=$(printf '2\n%s\n2\n' "$first_idx" | run_ctl subscription 2>&1)
+assert_contains "sub: subscription picker shown" 'ВЫБОР ПОДПИСКИ' "$out"
+assert_contains "sub: add user picker shown" 'ВЫБОР ПОЛЬЗОВАТЕЛЯ' "$out"
+assert_not_contains "sub: add never asks token" 'Токен:' "$out"
+assert_not_contains "sub: add never asks UUID" 'UUID:' "$out"
+assert_true "sub: user1 added to chosen subscription" \
+    "$(jq -e 'any(.clients[]?; .name == "user1" and .uuid == "22222222-2222-4222-8222-222222222222")' "$first_sub" >/dev/null 2>&1; echo $?)"
+assert_eq "sub: existing token unchanged" "$first_token" "$(jq -r '.token' "$first_sub")"
+
+# Interactive remove-client: remove user1 from that subscription by name.
+out=$(printf '3\n%s\n2\n' "$first_idx" | run_ctl subscription 2>&1)
+assert_contains "sub: client picker shown" 'ВЫБОР КЛИЕНТА ПОДПИСКИ' "$out"
+assert_not_contains "sub: remove never asks token" 'Токен:' "$out"
+assert_false "sub: user1 removed from subscription" \
+    "$(jq -e 'any(.clients[]?; .name == "user1")' "$first_sub" >/dev/null 2>&1; echo $?)"
+assert_true "sub: main client preserved" \
+    "$(jq -e 'any(.clients[]?; .name == "main" and .uuid == "11111111-1111-4111-8111-111111111111")' "$first_sub" >/dev/null 2>&1; echo $?)"
+
+# View and delete also use the list, not a typed token.
+out=$(printf '4\n%s\n' "$new_idx" | run_ctl subscription 2>&1)
+assert_contains "sub: view by list works" 'vless://' "$out"
+out=$(printf '5\n%s\n' "$new_idx" | run_ctl subscription 2>&1)
+assert_eq "sub: deleted via picker" "no" "$([[ -f "$new_sub" ]] && echo yes || echo no)"
+
+# UUIDs and the pre-existing subscription token were never rewritten.
+assert_eq "sub: users.json unchanged" "$users_hash_before" "$(sha256sum "$SUBS_TEST_USERS" | cut -d' ' -f1)"
+assert_eq "sub: first subscription token preserved" "$first_token" "$(jq -r '.token' "$first_sub")"
+assert_eq "sub: main uuid preserved" "$main_uuid_before" "$(jq -r '.clients[] | select(.name == "main") | .uuid' "$first_sub")"
+assert_true "sub: first subscription still exists" "$([[ -f "$first_sub" ]] && echo 0 || echo 1)"
+
+# Profile-Title is added only to the managed vhost's /sub/ location.
+MANAGED_VHOST="$SCRATCH/nginx/managed-vhost.conf"
+FOREIGN_VHOST="$SCRATCH/nginx/foreign-vhost.conf"
+cat > "$MANAGED_VHOST" <<'EOF'
+server {
+    listen 9443 ssl;
+    server_name sub.example.com;
+    location /sub/ { add_header Cache-Control "no-store" always; }
+    location / { return 404; }
+}
+EOF
+cat > "$FOREIGN_VHOST" <<'EOF'
+server { listen 8080; server_name other.example.com; location / { return 200; } }
+EOF
+foreign_hash=$(sha256sum "$FOREIGN_VHOST" | cut -d' ' -f1)
+out=$(NGINX_SUBS_SITE="$MANAGED_VHOST" run_ctl subscription list 2>&1)
+assert_contains "sub: Profile-Title added to managed vhost" 'add_header Profile-Title "xray-subscription" always;' "$(cat "$MANAGED_VHOST")"
+assert_eq "sub: foreign vhost untouched" "$foreign_hash" "$(sha256sum "$FOREIGN_VHOST" | cut -d' ' -f1)"
+out2=$(NGINX_SUBS_SITE="$MANAGED_VHOST" run_ctl subscription list 2>&1)
+assert_eq "sub: header insertion idempotent" "1" "$(grep -c 'Profile-Title' "$MANAGED_VHOST")"
 
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

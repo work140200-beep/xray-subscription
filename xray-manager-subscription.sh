@@ -1144,6 +1144,63 @@ cascade_restart_if_confirmed() {
     return 0
 }
 
+# ── Hiddify profile title (HTTP header only) ─────────────────────────────────
+# The token stays a random secret and the Base64 body is never modified.
+PROFILE_TITLE="xray-subscription"
+subs_profile_title() { printf '%s' "$PROFILE_TITLE"; }
+
+# Adds Profile-Title only to the installer-managed subscription vhost and only
+# inside its /sub/ location. Foreign web servers are never touched.
+ensure_subs_profile_header() {
+    local site="${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}"
+    local tmp backup
+    [[ -f "$site" ]] || return 0
+    grep -q 'location /sub/' "$site" || return 0
+    if grep -q 'Profile-Title' "$site"; then
+        return 0
+    fi
+    backup="${site}.profile-title.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "$site" "$backup" >/dev/null 2>&1 || return 1
+    tmp=$(mktemp) || return 1
+    if ! awk '
+        /location \/sub\// {
+            if (index($0, "{") > 0) {
+                pos = index($0, "{")
+                print substr($0, 1, pos) " add_header Profile-Title \"xray-subscription\" always;" substr($0, pos + 1)
+                added = 1
+                next
+            }
+            inloc = 1
+            print
+            next
+        }
+        inloc && /\{/ && !added {
+            print
+            print "      add_header Profile-Title \"xray-subscription\" always;"
+            added = 1
+            next
+        }
+        { print }
+        END { if (!added) exit 3 }
+    ' "$site" > "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    if ! grep -q 'add_header Profile-Title "xray-subscription" always;' "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
+    if have nginx; then
+        if ! nginx -t >/dev/null 2>&1; then
+            cp -a "$backup" "$site" >/dev/null 2>&1 || true
+            core_err "nginx -t провалился — Profile-Title не применён, vhost восстановлен."
+            return 1
+        fi
+        systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
+    fi
+    printf 'Profile-Title: %s\n' "$PROFILE_TITLE"
+    return 0
+}
+
 # ── Let's Encrypt rules ──────────────────────────────────────────────────────
 # Prints an ACME HTTP-01 webroot command. Real email mandatory; no unsafe flag.
 certbot_certonly_cmd() {
@@ -3055,17 +3112,119 @@ case "$cmd" in
     xray_access_setup
     sync_all_services; restart_xray; restart_hy2; refresh_subs; printf 'Домен обновлён: %s\n' "$domain" ;;
   subscription)
+    # Keep the managed vhost's Hiddify profile title up to date; never touch
+    # a web server that the project does not manage.
+    ensure_subs_profile_header || printf '%s\n' 'Profile-Title: не удалось обновить управляемый vhost' >&2
     # Interactive submenu plus non-interactive subcommands for automation.
+    # Interactive helpers: the administrator picks names, never UUIDs/tokens.
+    # Results are exported through globals because command substitution would
+    # run these functions in a subshell.
+    SUB_CHOICE_USER=""; SUB_CHOICE_UUID=""; SUB_CHOICE_TOKEN=""; SUB_CHOICE_FILE=""
+    SUB_CHOICE_CLIENT=""; SUB_CHOICE_CLIENT_UUID=""; SUB_LAST_URL=""
+
+    choose_user() {
+        local -a names=() uuids=() choice="" email uuid status
+        printf '\n===== ВЫБОР ПОЛЬЗОВАТЕЛЯ =====\n\n'
+        while IFS=$'\t' read -r email uuid status; do
+            status="${status%$'\r'}"; uuid="${uuid%$'\r'}"
+            [[ -n "$email" && -n "$uuid" ]] || continue
+            [[ "${status:-active}" == active ]] || continue
+            names+=("$email"); uuids+=("$uuid")
+            printf '%d) %s\n' "${#names[@]}" "$email"
+        done < <(users_list)
+        if [[ ${#names[@]} -eq 0 ]]; then
+            printf '\nНет активных пользователей.\n'
+            return 1
+        fi
+        printf '\n0) Назад\n\nВыберите пользователя: '
+        read -r choice || return 1
+        [[ "$choice" =~ ^[0-9]+$ ]] || return 1
+        [[ "$choice" == 0 ]] && return 1
+        (( choice >= 1 && choice <= ${#names[@]} )) || return 1
+        SUB_CHOICE_USER="${names[$((choice-1))]}"
+        SUB_CHOICE_UUID="${uuids[$((choice-1))]}"
+        return 0
+    }
+
+    choose_subscription() {
+        local -a files=() tokens=() choice="" f token
+        printf '\n===== ВЫБОР ПОДПИСКИ =====\n\n'
+        for f in "$SUBS_DIR"/*; do
+            [[ -f "$f" ]] || continue
+            token=$(jq -r '.token' "$f" 2>/dev/null || true)
+            token="${token%$'\r'}"
+            [[ -n "$token" ]] || continue
+            files+=("$f"); tokens+=("$token")
+            printf '%d) %s — %s\n' "${#files[@]}" "$token" "$(sub_url "$token")"
+        done
+        if [[ ${#files[@]} -eq 0 ]]; then
+            printf '\nПодписок нет.\n'
+            return 1
+        fi
+        printf '\n0) Назад\n\nВыберите подписку: '
+        read -r choice || return 1
+        [[ "$choice" =~ ^[0-9]+$ ]] || return 1
+        [[ "$choice" == 0 ]] && return 1
+        (( choice >= 1 && choice <= ${#files[@]} )) || return 1
+        SUB_CHOICE_FILE="${files[$((choice-1))]}"
+        SUB_CHOICE_TOKEN="${tokens[$((choice-1))]}"
+        return 0
+    }
+
+    choose_subscription_client() {
+        local -a names=() uuids=() choice="" n u
+        printf '\n===== ВЫБОР КЛИЕНТА ПОДПИСКИ =====\n\n'
+        while IFS=$'\t' read -r n u; do
+            u="${u%$'\r'}"
+            [[ -n "$n" && -n "$u" ]] || continue
+            names+=("$n"); uuids+=("$u")
+            printf '%d) %s\n' "${#names[@]}" "$n"
+        done < <(jq -r '.clients[]? | [.name,.uuid] | @tsv' "$SUB_CHOICE_FILE" 2>/dev/null)
+        if [[ ${#names[@]} -eq 0 ]]; then
+            printf '\nВ подписке нет клиентов.\n'
+            return 1
+        fi
+        printf '\n0) Назад\n\nВыберите клиента: '
+        read -r choice || return 1
+        [[ "$choice" =~ ^[0-9]+$ ]] || return 1
+        [[ "$choice" == 0 ]] && return 1
+        (( choice >= 1 && choice <= ${#names[@]} )) || return 1
+        SUB_CHOICE_CLIENT="${names[$((choice-1))]}"
+        SUB_CHOICE_CLIENT_UUID="${uuids[$((choice-1))]}"
+        return 0
+    }
+
     subscription_menu() {
+        local schoice=""
         printf '===== Управление подписками =====\n'
         printf '1) создать подписку\n2) добавить клиента\n3) удалить клиента\n4) просмотр\n5) удалить подписку\n6) refresh-all\n0) назад\n'
         read -rp 'Ваш выбор: ' schoice
         case "$schoice" in
-          1) read -rp "UUID клиента: " su; read -rp "Имя: " sn; subscription_dispatch create "$su" "$sn" ;;
-          2) read -rp "Токен: " st; read -rp "UUID: " su; read -rp "Имя: " sn; subscription_dispatch add-client "$st" "$su" "$sn" ;;
-          3) read -rp "Токен: " st; read -rp "UUID: " su; subscription_dispatch remove-client "$st" "$su" ;;
-          4) read -rp "Токен: " st; subscription_dispatch view "$st" ;;
-          5) read -rp "Токен: " st; subscription_dispatch delete "$st" ;;
+          1)
+            choose_user || return 0
+            subscription_dispatch create "$SUB_CHOICE_UUID" "$SUB_CHOICE_USER"
+            if [[ -n "$SUB_LAST_URL" ]] && command -v qrencode >/dev/null 2>&1; then
+                printf '%s' "$SUB_LAST_URL" | qrencode -t ansiutf8 2>/dev/null || true
+            fi
+            ;;
+          2)
+            choose_subscription || return 0
+            choose_user || return 0
+            subscription_dispatch add-client "$SUB_CHOICE_TOKEN" "$SUB_CHOICE_UUID" "$SUB_CHOICE_USER"
+            ;;
+          3)
+            choose_subscription || return 0
+            choose_subscription_client || return 0
+            subscription_dispatch remove-client "$SUB_CHOICE_TOKEN" "$SUB_CHOICE_CLIENT_UUID"
+            ;;
+          4)
+            choose_subscription || return 0
+            subscription_dispatch view "$SUB_CHOICE_TOKEN"
+            ;;
+          5)
+            choose_subscription || return 0
+            subscription_dispatch delete "$SUB_CHOICE_TOKEN"
+            ;;
           6) subscription_dispatch refresh-all ;;
           0) return 0 ;;
           *) printf 'Неизвестный пункт.\n' ;;
@@ -3086,7 +3245,8 @@ case "$cmd" in
             token=$(openssl rand -hex 18)
             jq -n --arg token "$token" --arg u "$uuid" --arg n "$name" '{token:$token,clients:[{name:$n,uuid:$u}]}' > "$SUBS_DIR/$token"
             chmod 600 "$SUBS_DIR/$token"; subscription_body "$SUBS_DIR/$token" | base64 -w0 > "$SUBS_WEBROOT/$token"
-            printf 'Подписка: %s\n' "$(sub_url "$token")" ;;
+            SUB_LAST_URL=$(sub_url "$token")
+            printf 'Подписка: %s\n' "$SUB_LAST_URL" ;;
           add-client)
             token="${1:-}"; uuid="${2:-}"; name="${3:-}"; file="$SUBS_DIR/$token"
             [[ -n "$token" && -f "$file" && -n "$uuid" ]] || die "Использование: subscription add-client TOKEN UUID NAME"
@@ -3192,7 +3352,7 @@ case "$cmd" in
      root $SUBS_WEBROOT;
      ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
      ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
-     location /sub/ { access_log off; rewrite ^/sub/(.*)\$ /\$1 break; try_files \$uri =404; default_type text/plain; add_header Cache-Control "no-store" always; }
+     location /sub/ { access_log off; rewrite ^/sub/(.*)\$ /\$1 break; try_files \$uri =404; default_type text/plain; add_header Cache-Control "no-store" always; add_header Profile-Title "xray-subscription" always; }
  }
 NGINX_SUB_EOF
         ln -sfn /etc/nginx/sites-available/xray-subscriptions /etc/nginx/sites-enabled/xray-subscriptions

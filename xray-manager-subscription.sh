@@ -49,38 +49,94 @@ main_menu_state() {
 }
 
 main_menu() {
-    local choice state
+    local R B D CY GR YE RE state choice cmd n
+    if [[ -t 1 ]]; then
+        R=$'\033[0m'; B=$'\033[1m'; D=$'\033[2m'
+        CY=$'\033[1;36m'; GR=$'\033[1;32m'; YE=$'\033[1;33m'; RE=$'\033[1;31m'
+    else
+        R=''; B=''; D=''; CY=''; GR=''; YE=''; RE=''
+    fi
+    mm_rule()   { printf '%s' "${D}"; printf '─%.0s' {1..64}; printf '%s\n' "$R"; }
+    mm_section() { printf '\n%s▌  %s%s\n' "${B}${YE}" "$1" "$R"; }
+    mm_item()   { printf '  %s%2s)%s  %s%-18s%s %s\n' "${B}${GR}" "$1" "$R" "${B}" "$2" "$R" "$3"; }
+
     while true; do
         state=$(main_menu_state)
-        note ""
-        note "===== ГЛАВНОЕ МЕНЮ XRAY / HYSTERIA2 ====="
-        note "Состояние сервера: $state"
-        if [[ "$state" == installed ]]; then
-            note "Существующая конфигурация обнаружена — установщик не запускается сам."
-        elif [[ "$state" == clean ]]; then
-            note "Сервер не настроен — установка доступна отдельным пунктом."
-        else
-            note "Обнаружена частичная/нестандартная установка — автоматических исправлений нет."
+        if [[ "$state" == installed || "$state" == partial ]] \
+           && declare -F load_settings_from_file >/dev/null 2>&1; then
+            load_settings_from_file
         fi
-        note "  1) Управление установленным сервером"
-        note "  2) Установка нового сервера"
-        note "  3) Добавление или изменение транспортов"
-        note "  4) Управление каскадом"
-        note "  5) Диагностика и проверка состояния"
-        note "  0) Выход"
-        read -rp 'Ваш выбор: ' choice || { note "Выход."; exit 0; }
-        case "$choice" in
-            1) manage_installed_server ;;
-            2) run_install_wizard ;;
-            3) change_transports_menu ;;
-            4) cascade_menu ;;
-            5) diagnostics_menu ;;
-            0) note "Выход."; exit 0 ;;
-            *) note "Неизвестный пункт." ;;
-        esac
+        local xstate hstate nstate
+        if systemctl is-active --quiet xray 2>/dev/null; then xstate="${GR}ON$R"; else xstate="${RE}OFF$R"; fi
+        if systemctl is-active --quiet hysteria-server 2>/dev/null; then hstate="${GR}ON$R"; else hstate="${RE}OFF$R"; fi
+        if systemctl is-active --quiet nginx 2>/dev/null; then nstate="${GR}ON$R"; else nstate="${D}OFF$R"; fi
+
+        mm_rule
+        printf '%s\n' "${B}${CY}   ██  XRAY / HYSTERIA2  —  ЦЕНТР УПРАВЛЕНИЯ  ██${R}"
+        mm_rule
+        printf '  %sДомен:%s %s   %sXray:%s %s   %sHysteria2:%s %s   %snginx:%s %s\n' \
+            "$B" "$R" "${DOMAIN:-—}" "$B" "$R" "$xstate" "$B" "$R" "$hstate" "$B" "$R" "$nstate"
+        printf '  %sСостояние сервера:%s %s   %sТранспорты:%s %s\n' \
+            "$B" "$R" "$state" "$B" "$R" "$(installed_transports)"
+        mm_rule
+
+        n=0
+        local -a CMDS=()
+        mm_add() { n=$((n+1)); mm_item "$n" "$1" "$2"; CMDS+=("$1"); }
+
+        mm_section 'УСТАНОВКА И СЛУЖБЫ'
+        mm_add installserver  'установить новый сервер'
+        mm_add startservices  'запустить выбранные службы'
+        mm_add stopservices   'остановить выбранные службы'
+        mm_add servicestatus  'статус служб'
+
+        mm_section 'ПОЛЬЗОВАТЕЛИ И КЛЮЧИ'
+        mm_add mainuser       'ссылка основного пользователя'
+        mm_add newuser        'создать пользователя'
+        mm_add rmuser         'удалить пользователя'
+        mm_add userlist       'список пользователей'
+        mm_add sharelink      'ссылка для существующего пользователя'
+
+        mm_section 'КАСКАД, МАСКИРОВКА, МАРШРУТИЗАЦИЯ, ГЕО'
+        mm_add setcascade     'настроить каскад (proxy chaining)'
+        mm_add unsetcascade   'отключить каскад'
+        mm_add setmask        'изменить маскировку (SNI/shortId/fp)'
+        mm_add routingmode    'RU напрямую, остальное — в туннель'
+        mm_add disable_routing 'отключить маршрутизацию (весь трафик напрямую)'
+        mm_add renewgeo       'обновить geo-базы'
+
+        mm_section 'ПОДПИСКИ'
+        mm_add subscription   'управление подписками'
+        mm_add setsubdomain   'настроить/сменить домен подписок'
+
+        mm_section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
+        mm_add xray-check     'служба, порты, ключи, ссылки'
+        mm_add hy2restart     'пересобрать конфиг и перезапустить Hysteria2'
+        mm_add setdomain      'сменить домен и сертификат'
+        mm_add fixcert        'перевыпустить сертификат'
+
+        printf '\n'
+        printf '%s' "${B}${CY}  Ваш выбор [0 — выход]: ${R}"
+        read -r choice || { printf '\n'; exit 0; }
+        if [[ "$choice" == 0 ]]; then printf '%s\n' "${GR}  Выход.${R}"; exit 0; fi
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= n )); then
+            cmd="${CMDS[$((choice-1))]}"
+            case "$cmd" in
+                installserver) run_install_wizard ;;
+                startservices|stopservices|servicestatus) "$cmd" || note "Ошибка: $cmd" ;;
+                *)
+                    if [[ -x "$BIN_DIR/xrayctl" ]]; then
+                        "$BIN_DIR/xrayctl" "$cmd"
+                    else
+                        note "Команда '$cmd' недоступна: не найден $BIN_DIR/xrayctl."
+                    fi
+                    ;;
+            esac
+        else
+            printf '%s\n' "${RE}  Неизвестный пункт: ${choice}${R}"
+        fi
     done
 }
-
 manage_installed_server() {
     local state choice
     state=$(main_menu_state)
@@ -3510,9 +3566,20 @@ fi
 printf 'Подсказка: %s/help. Меню: xray-menu\n' "$HOME"
 }
 
-if [[ "${1:-}" == "--install" ]]; then
-    shift
-    run_install_wizard "$@"
-else
-    main_menu "$@"
-fi
+case "${1:-}" in
+    --install)
+        shift
+        run_install_wizard "$@"
+        ;;
+    --cascade-disable)
+        cascade_disable_config && cascade_restart_if_confirmed
+        exit $?
+        ;;
+    --cascade-status)
+        cascade_info
+        exit $?
+        ;;
+    *)
+        main_menu "$@"
+        ;;
+esac

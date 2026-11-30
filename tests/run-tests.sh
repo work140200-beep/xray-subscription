@@ -2224,7 +2224,7 @@ EOF
 # ─────────────────────────── dispatcher ─────────────────────────────────────
 # ─────────────────── SLICE 47: v8 main menu and safe cascade ────────────────
 slice_v8_main_menu() {
-    hdr "SLICE 47 — v8: main menu first, safe cascade disable"
+    hdr "SLICE 47 — v8: colored main menu first, safe cascade disable"
     local d; d=$(tmp_dir)
     local stub="$d/stub"; mkdir -p "$stub"
     cat > "$stub/systemctl" <<'EOF'
@@ -2235,7 +2235,6 @@ EOF
     chmod +x "$stub/systemctl"
     local sp; sp=$(shell_path "$stub")
 
-    # Runs the real entry point in an isolated tree. No wizard is started.
     run_menu() {
         local dir="$1" input="$2"
         ( cd "$dir" && printf '%b' "$input" | env PATH="$sp:$PATH" TMPDIR="$d" \
@@ -2244,6 +2243,15 @@ EOF
             XRAY_SETTINGS="$dir/etc/.settings" \
             HY2_CONFIG_FILE="$dir/etc/hysteria.yaml" \
             bash "$ROOT/xray-manager-subscription.sh" ) 2>&1
+    }
+    run_cascade_disable() {
+        local dir="$1"
+        ( cd "$dir" && env PATH="$sp:$PATH" TMPDIR="$d" CASCADE_RESTART_ANS=n \
+            XRAY_ETC="$dir/etc" XRAY_BIN_DIR="$dir/bin" \
+            XRAY_CONFIG_FILE="$dir/etc/config.json" \
+            XRAY_SETTINGS="$dir/etc/.settings" \
+            HY2_CONFIG_FILE="$dir/etc/hysteria.yaml" \
+            bash "$ROOT/xray-manager-subscription.sh" --cascade-disable ) 2>&1
     }
     make_case() {
         local dir="$1" settings="$2" config="$3"
@@ -2256,28 +2264,31 @@ EOF
     local clean="$d/clean"; mkdir -p "$clean/etc" "$clean/bin"
     local out; out=$(run_menu "$clean" '0\n'); local rc=$?
     assert_true "v8: clean server exits from main menu" "$rc" "$out"
-    assert_contains "v8: main menu is first screen" 'ГЛАВНОЕ МЕНЮ' "$out"
-    assert_not_contains "v8: clean server does not start wizard" 'Введите комбинацию (например 1,3 или 4)' "$out"
+    assert_contains "v8: colored menu is first screen" 'ЦЕНТР УПРАВЛЕНИЯ' "$out"
+    assert_contains "v8: users section" 'ПОЛЬЗОВАТЕЛИ И КЛЮЧИ' "$out"
+    assert_contains "v8: cascade section" 'КАСКАД, МАСКИРОВКА, МАРШРУТИЗАЦИЯ, ГЕО' "$out"
+    assert_contains "v8: subscriptions section" 'ПОДПИСКИ' "$out"
+    assert_contains "v8: diagnostics section" 'ДИАГНОСТИКА И СЕРТИФИКАТЫ' "$out"
     assert_contains "v8: clean state detected" 'Состояние сервера: clean' "$out"
+    assert_contains "v8: install item available" 'установить новый сервер' "$out"
+    assert_not_contains "v8: clean server does not start wizard" 'Введите комбинацию (например 1,3 или 4)' "$out"
 
     local vless="$d/vless"
     make_case "$vless" 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\n' "$base_cfg"
-    out=$(run_menu "$vless" '1\n5\n0\n')
-    assert_contains "v8: installed VLESS opens management" 'УПРАВЛЕНИЕ УСТАНОВЛЕННЫМ СЕРВЕРОМ' "$out"
-    assert_contains "v8: installed VLESS transport shown" 'tcp=1' "$out"
+    out=$(run_menu "$vless" '0\n')
+    assert_contains "v8: installed VLESS shows transports" 'tcp=1 xhttp=0 hy2=0' "$out"
     assert_not_contains "v8: installed VLESS does not reinstall" '===== Выбор транспортов =====' "$out"
 
     local hy2="$d/hy2"
     make_case "$hy2" 'sel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 1\n' "$base_cfg"
     : > "$hy2/etc/hysteria.yaml"
-    out=$(run_menu "$hy2" '1\n5\n0\n')
-    assert_contains "v8: installed Hysteria2 opens management" 'УПРАВЛЕНИЕ УСТАНОВЛЕННЫМ СЕРВЕРОМ' "$out"
-    assert_contains "v8: installed Hysteria2 transport shown" 'hy2=1' "$out"
+    out=$(run_menu "$hy2" '0\n')
+    assert_contains "v8: installed Hysteria2 shows transports" 'tcp=0 xhttp=0 hy2=1' "$out"
     assert_not_contains "v8: installed Hysteria2 does not reinstall" '===== Выбор транспортов =====' "$out"
 
     local multi="$d/multi"
     make_case "$multi" 'sel_tcp: 1\nsel_xhttp: 1\nsel_hy2: 1\n' "$base_cfg"
-    out=$(run_menu "$multi" '1\n5\n0\n')
+    out=$(run_menu "$multi" '0\n')
     assert_contains "v8: multiple transports shown" 'tcp=1 xhttp=1 hy2=1' "$out"
     assert_not_contains "v8: multiple transports do not reinstall" '===== Выбор транспортов =====' "$out"
 
@@ -2286,10 +2297,10 @@ EOF
       '{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"},{"tag":"cascade","protocol":"vless","settings":{"address":"vpn.example.com","port":443,"id":"x"}}],"routing":{"rules":[{"type":"field","outboundTag":"block","domain":["geosite:category-ads-all"]},{"type":"field","network":"tcp,udp","outboundTag":"cascade","comment":"cascade-default"}]},"inbounds":[]}'
     local cfg="$casc/etc/config.json" before after
     before=$(sha256sum "$cfg" | cut -d' ' -f1)
-    out=$(run_menu "$casc" '4\n3\n\n0\n')
+    out=$(run_cascade_disable "$casc")
     after=$(sha256sum "$cfg" | cut -d' ' -f1)
     assert_false "v8: cascade disable changed config" "$([[ "$before" == "$after" ]] && echo 0 || echo 1)"
-    assert_contains "v8: cascade disabled through menu" 'cascade disabled: default=direct' "$out"
+    assert_contains "v8: cascade disabled" 'cascade disabled: default=direct' "$out"
     assert_true "v8: direct route restored" \
         "$(jq -e 'any(.routing.rules[]?; .comment == "default-rule" and .outboundTag == "direct")' "$cfg" >/dev/null 2>&1; echo $?)"
     assert_true "v8: cascade outbound preserved" \
@@ -2297,7 +2308,7 @@ EOF
     assert_contains "v8: transports preserved" 'sel_tcp: 1' "$(cat "$casc/etc/.settings")"
     assert_not_contains "v8: cascade disable did not start installer" '===== Выбор транспортов =====' "$out"
     local snap; snap=$(cat "$cfg")
-    out=$(run_menu "$casc" '4\n3\n\n0\n')
+    out=$(run_cascade_disable "$casc")
     assert_eq "v8: second disable is idempotent" "$snap" "$(cat "$cfg")"
     assert_contains "v8: idempotent no-op reported" 'no-op' "$out"
 
@@ -2306,13 +2317,12 @@ EOF
     printf '%s\n' '{ this is not json' > "$bad/etc/config.json"
     printf 'sel_tcp: 1\n' > "$bad/etc/.settings"
     before=$(sha256sum "$bad/etc/config.json" | cut -d' ' -f1)
-    out=$(run_menu "$bad" '4\n3\n\n0\n')
+    out=$(run_cascade_disable "$bad")
     after=$(sha256sum "$bad/etc/config.json" | cut -d' ' -f1)
     assert_eq "v8: invalid config is not overwritten" "$before" "$after"
     assert_contains "v8: unknown state explained" 'не определено' "$out"
     rm -rf "$d"
 }
-
 # ─────────────────── SLICE 48: v8 Hysteria2 upstream cascade ────────────────
 slice_v8_hy2_cascade() {
     hdr "SLICE 48 — v8: Hysteria2 upstream cascade (enable/disable/verify)"

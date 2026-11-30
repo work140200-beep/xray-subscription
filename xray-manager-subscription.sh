@@ -3296,22 +3296,12 @@ while true; do
     add sharelink       'ссылка для существующего пользователя'
 
     section 'КАСКАД, МАСКИРОВКА, МАРШРУТИЗАЦИЯ, ГЕО'
-    if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
-        add setcascade      'настроить каскад (proxy chaining)'
-        add unsetcascade    'отключить каскад'
-        add cascadestatus   'состояние каскада'
-        add cascadeenable   'включить или изменить каскад'
-        add cascadedisable  'безопасное отключение каскада'
-        add cascadeverify   'проверка конфигурации каскада'
-        if [[ "$SECURITY" == reality ]]; then
-            add setmask      'изменить маскировку (SNI/shortId/fp)'
-        fi
-        add routingmode     'RU напрямую, остальное — в туннель'
-        add disable_routing 'отключить маршрутизацию (весь трафик напрямую)'
-        add renewgeo        'обновить geo-базы'
-    else
-        printf '  %sне установлены TCP/XHTTP-транспорты%s\n' "$D" "$R"
-    fi
+    add setcascade      'настроить каскад (proxy chaining)'
+    add unsetcascade    'отключить каскад'
+    add setmask         'изменить маскировку (SNI/shortId/fp)'
+    add routingmode     'RU напрямую, остальное — в туннель'
+    add disable_routing 'отключить маршрутизацию (весь трафик напрямую)'
+    add renewgeo        'обновить geo-базы'
 
     section 'ПОДПИСКИ'
     add subscription    'управление подписками'
@@ -3319,9 +3309,7 @@ while true; do
 
     section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
     add xray-check      'служба, порты, ключи, ссылки'
-    if [[ "$SEL_HY2" == 1 ]]; then
-        add hy2restart   'пересобрать конфиг и перезапустить Hysteria2'
-    fi
+    add hy2restart      'пересобрать конфиг и перезапустить Hysteria2'
     add setdomain       'сменить домен и сертификат'
     add fixcert         'перевыпустить сертификат'
 

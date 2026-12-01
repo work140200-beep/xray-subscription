@@ -434,6 +434,33 @@ slice_menu() {
     theme_menu=$(awk '/^cat > "\$TMP" <<.XRAY_MENU_EOF.$/{f=1;next} f&&/^XRAY_MENU_EOF$/{exit} f' "$ROOT/install-xray-menu-theme.sh")
     assert_eq "installer embeds current menu" "$src_menu" "$inst_menu"
     assert_eq "theme embeds current menu" "$src_menu" "$theme_menu"
+
+    # The main_menu() helper uses its own mm_add list; legacy items must keep
+    # their exact relative positions and numbers, new items must come last.
+    local mm_order
+    mm_order=$(awk '/^main_menu\(\)/,/^  mm_section .УСТАНОВКА И СЛУЖБЫ/' "$ROOT/xray-manager-subscription.sh" >/dev/null 2>&1; \
+        sed -n '/mm_add installserver/,/read -r choice/p' "$ROOT/xray-manager-subscription.sh" \
+        | awk '/^[[:space:]]*mm_add /{print $2}')
+    local mm_legacy='startservices stopservices servicestatus mainuser newuser rmuser userlist sharelink setcascade unsetcascade setmask routingmode disable_routing renewgeo subscription setsubdomain xray-check hy2restart setdomain fixcert'
+    mm_prev=-1
+    for item in $mm_legacy; do
+        idx=$(printf '%s\n' "$mm_order" | grep -n "^${item}$" | head -1 | cut -d: -f1)
+        if [[ -z "$idx" ]]; then bad "mm_add keeps $item" "missing"; continue; fi
+        if (( idx <= mm_prev )); then bad "mm_add order $item" "$idx <= $mm_prev"; else ok "mm_add order $item"; fi
+        mm_prev=$idx
+    done
+    local mm_first_media mm_last_legacy
+    mm_first_media=$(printf '%s\n' "$mm_order" | grep -n '^mediaportal' | head -1 | cut -d: -f1)
+    mm_last_legacy=$mm_prev
+    if [[ -n "$mm_first_media" ]] && (( mm_first_media > mm_last_legacy )); then
+        ok "mm_add media commands come after legacy items"
+    else
+        bad "mm_add media commands come after legacy items" "first=$mm_first_media legacy_last=$mm_last_legacy"
+    fi
+    local mm_media_count
+    mm_media_count=$(printf '%s\n' "$mm_order" | grep -c '^mediaportal')
+    assert_eq "mm_add adds four media commands" "4" "$mm_media_count"
+    assert_eq "mm_add leaves 21 legacy items" "21" "$mm_last_legacy"
 }
 
 # ─────────────────────────── SLICE 10: installer safety ─────────────────────

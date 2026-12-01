@@ -903,7 +903,12 @@ exit 0
 EOF2
 cat > "$SD_STUB/nginx" <<EOF2
 #!/bin/bash
-if [ "\$1" = -t ] && [ "\${SD_NGINX_FAIL:-0}" = 1 ]; then exit 1; fi
+# Controlled counter: the first nginx -t succeeds, the second one fails.
+if [ "\$1" = -t ]; then
+  N=\$(cat "\${SD_NGINX_T_FILE:-$SCRATCH/sd-nginx-t.count}" 2>/dev/null || echo 0)
+  N=\$((N + 1)); echo "\$N" > "\${SD_NGINX_T_FILE:-$SCRATCH/sd-nginx-t.count}"
+  if [ "\$N" = "\${SD_NGINX_FAIL_AT:-0}" ]; then exit 1; fi
+fi
 if [ "\$1" = reload ] && [ "\$2" = nginx ]; then
   if grep -q 'NEW-CERT' "\$ROOT_DIR/tls/fullchain.pem" 2>/dev/null; then
     printf 'reload nginx cert=NEW-CERT\n' >> "$SD_LOG"
@@ -996,9 +1001,9 @@ printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example
     "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
 printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
 gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
-export SD_NGINX_FAIL=1
+export SD_NGINX_FAIL_AT=2; echo 0 > "$SCRATCH/sd-nginx-t.count"
 sd_fail_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_fail_rc=$?
-unset SD_NGINX_FAIL
+unset SD_NGINX_FAIL_AT
 assert_false "setdomain rollback: failure returned" "$sd_fail_rc"
 assert_contains "setdomain rollback: error explained" 'nginx -t провалился' "$sd_fail_out"
 assert_contains "setdomain rollback: old cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
@@ -1040,9 +1045,9 @@ mkdir -p "$SD_LE/new.example.com"
 printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
 printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
 acme_before2=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
-: > "$SD_LOG"; export SD_NGINX_FAIL=1
+: > "$SD_LOG"; export SD_NGINX_FAIL_AT=2; echo 0 > "$SCRATCH/sd-nginx-t.count"
 sd_second_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_second_rc=$?
-unset SD_NGINX_FAIL
+unset SD_NGINX_FAIL_AT
 assert_false "setdomain second-nginx-t: failure returned" "$sd_second_rc"
 assert_contains "setdomain second-nginx-t: nginx error explained" 'nginx -t провалился' "$sd_second_out"
 assert_contains "setdomain second-nginx-t: installed cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
@@ -1060,15 +1065,44 @@ printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/p
 mkdir -p "$SD_LE/new.example.com"
 printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
 printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
-: > "$SD_LOG"; export SD_NGINX_FAIL=1
+: > "$SD_LOG"; export SD_NGINX_FAIL_AT=2; echo 0 > "$SCRATCH/sd-nginx-t.count"
 SD_CFG_SAVE="$CONFIG_FILE"; CONFIG_FILE="$HY2_ONLY_CFG"
 sd_hy2_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_hy2_rc=$?
 CONFIG_FILE="$SD_CFG_SAVE"
-unset SD_NGINX_FAIL
+unset SD_NGINX_FAIL_AT
 assert_false "setdomain hy2-only: failure returned" "$sd_hy2_rc"
 assert_eq "setdomain hy2-only: no Xray config created" "no" "$([[ -f "$HY2_ONLY_CFG" ]] && echo yes || echo no)"
 assert_contains "setdomain hy2-only: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
 assert_contains "setdomain hy2-only: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+# Rollback must recreate nothing that was absent before the operation.
+# Case A: server-address absent, Xray config and .settings present.
+printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+rm -f "$ETC/server-address"
+mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
+printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+server_address_absent_before=$([[ -f "$ETC/server-address" ]] && echo no || echo yes)
+: > "$SD_LOG"; export SD_NGINX_FAIL_AT=2; echo 0 > "$SCRATCH/sd-nginx-t.count"
+sd_absent_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_absent_rc=$?
+unset SD_NGINX_FAIL_AT
+assert_false "setdomain absent-files: failure returned" "$sd_absent_rc"
+assert_contains "setdomain absent-files: error explained" 'nginx -t провалился' "$sd_absent_out"
+assert_eq "setdomain absent-files: no server-address created" "no" "$([[ -f "$ETC/server-address" ]] && echo yes || echo no)"
+assert_contains "setdomain absent-files: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "setdomain absent-files: key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_contains "setdomain absent-files: settings present" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+
+# Case B: .settings absent — setdomain must not create it before failing.
+SD_ABSENT_SETTINGS="$SCRATCH/no-settings-for-sd"
+rm -f "$SD_ABSENT_SETTINGS"
+SD_SETTINGS_SAVE3="$SETTINGS_FILE"; SETTINGS_FILE="$SD_ABSENT_SETTINGS"
+sd_nosettings_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain 2>&1); sd_nosettings_rc=$?
+SETTINGS_FILE="$SD_SETTINGS_SAVE3"
+assert_false "setdomain no-settings: failure returned" "$sd_nosettings_rc"
+assert_eq "setdomain no-settings: settings not created" "no" "$([[ -f "$SD_ABSENT_SETTINGS" ]] && echo yes || echo no)"
+assert_eq "setdomain no-settings: no server-address created" "no" "$([[ -f "$ETC/server-address" ]] && echo yes || echo no)"
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

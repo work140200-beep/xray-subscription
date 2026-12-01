@@ -109,17 +109,19 @@ main_menu() {
         mm_add subscription   'управление подписками'
         mm_add setsubdomain   'настроить/сменить домен подписок'
 
-        mm_section 'HOME MEDIA PORTAL'
-        mm_add mediaportalstatus    'состояние медиапортала'
-        mm_add mediaportalenable    'включить медиапортал'
-        mm_add mediaportaldisable   'отключить медиапортал'
-        mm_add mediaportalreinstall 'переустановить медиапортал'
-
         mm_section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
         mm_add xray-check     'служба, порты, ключи, ссылки'
         mm_add hy2restart     'пересобрать конфиг и перезапустить Hysteria2'
         mm_add setdomain      'сменить домен и сертификат'
         mm_add fixcert        'перевыпустить сертификат'
+
+        # New functionality is added AFTER every legacy item; legacy names,
+        # ordering and numbers (xray-check=18 … fixcert=21) never change.
+        mm_section 'HOME MEDIA PORTAL'
+        mm_add mediaportalstatus    'состояние медиапортала'
+        mm_add mediaportalenable    'включить медиапортал'
+        mm_add mediaportaldisable   'отключить медиапортал'
+        mm_add mediaportalreinstall 'переустановить медиапортал'
 
         printf '\n'
         printf '%s' "${B}${CY}  Ваш выбор [0 — выход]: ${R}"
@@ -3762,7 +3764,7 @@ case "$cmd" in
     SD_MASK_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-mask"
     SD_ACME_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
     SD_ACME_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
-    SD_HAVE_MEDIA=0; SD_HAVE_MASK=0; SD_HAVE_ACME=0; SD_HAVE_CONFIG=0
+    SD_HAVE_MEDIA=0; SD_HAVE_MASK=0; SD_HAVE_ACME=0; SD_HAVE_CONFIG=0; SD_HAVE_SETTINGS=0; SD_HAVE_ADDRESS=0
     SD_HAVE_MEDIA_LINK=0; SD_HAVE_MASK_LINK=0; SD_HAVE_ACME_LINK=0
     SD_MEDIA_TARGET=""; SD_MASK_TARGET=""; SD_ACME_TARGET=""
     SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""; SD_ACME_BACKUP=""
@@ -3780,7 +3782,7 @@ case "$cmd" in
     if [[ -f "$ROOT_DIR/tls/fullchain.pem" ]]; then SD_HAVE_CERT=1; SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."; cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."; fi
     if [[ -f "$ROOT_DIR/tls/privkey.pem" ]]; then SD_HAVE_KEY=1; SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."; cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."; fi
     if [[ -f "$SETTINGS_FILE" ]]; then SD_HAVE_SETTINGS=1; SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."; cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."; fi
-    if [[ -f "$ROOT_DIR/server-address" ]]; then SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
+    if [[ -f "$ROOT_DIR/server-address" ]]; then SD_HAVE_ADDRESS=1; SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
 
     sd_link() { # path target — create symlink, tolerate an existing one
         ln -sfn "$2" "$1" 2>/dev/null || true
@@ -3794,7 +3796,20 @@ case "$cmd" in
         [[ "$SD_HAVE_ACME" == 1 ]] && cp -a "$SD_ACME_BACKUP" "$SD_ACME_SITE" 2>/dev/null || true
         [[ "$SD_HAVE_CONFIG" == 1 ]] && cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" 2>/dev/null || true
         [[ "$SD_HAVE_SETTINGS" == 1 ]] && cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" 2>/dev/null || true
-        if [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]]; then cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || true; fi
+        # server-address and .settings must return to their original state:
+        # restored when they existed, removed when they did not.
+        [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]] \
+            && cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || true
+        [[ "$SD_HAVE_ADDRESS" == 1 ]] || rm -f "$ROOT_DIR/server-address"
+        [[ "$SD_HAVE_SETTINGS" == 1 ]] || rm -f "$SETTINGS_FILE"
+        # Only Nginx is touched, and only in own-nginx mode; mode == existing
+        # webroot keeps full ownership outside the installer.
+        if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]] \
+           && have nginx && [[ -f "$SD_ACME_SITE" || "$SD_HAVE_ACME" == 1 ]]; then
+            nginx -t >/dev/null 2>&1 || return 1
+            systemctl reload nginx >/dev/null 2>&1 || return 1
+            systemctl is-active --quiet nginx || return 1
+        fi
         # Files that did not exist must NOT be recreated by the rollback.
         [[ "$SD_HAVE_MEDIA" == 1 ]] || rm -f "$SD_MEDIA_SITE"
         [[ "$SD_HAVE_MASK" == 1 ]] || rm -f "$SD_MASK_SITE"
@@ -3806,7 +3821,7 @@ case "$cmd" in
         [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_TARGET" || rm -f "$SD_MASK_LINK"
         [[ "$SD_HAVE_ACME_LINK" == 1 ]] && sd_link "$SD_ACME_LINK" "$SD_ACME_TARGET" || rm -f "$SD_ACME_LINK"
     }
-    sd_fail() { local msg="$1"; sd_restore; die "$msg"; }
+    sd_fail() { local msg="$1"; if ! sd_restore; then die "$msg (partial rollback: check vhosts and Nginx)"; fi; die "$msg"; }
 
     # P1-3: ACME vhost must accept HTTP-01 for the NEW domain BEFORE certbot.
     # MEDIA_ENABLED is restored by load_settings_from_file, so the HTTP ->

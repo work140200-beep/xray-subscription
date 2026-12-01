@@ -840,7 +840,7 @@ exit 0
 EOF
 chmod +x "$STUB_M/systemctl"
 run_ctl_media() {
-  PATH="$STUB_M:$STUB_PATH:$PATH" TMPDIR="$SCRATCH" \
+  PATH="$(shell_path "$STUB_M"):$STUB_PATH:$PATH" TMPDIR="$SCRATCH" \
   MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
   NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
   MEDIA_RESTART_ANS=n bash "$BIN/xrayctl" "$@" 2>&1
@@ -877,6 +877,104 @@ for combo in '1|0|0' '0|1|0' '0|0|1' '1|1|0' '1|0|1' '0|1|1' '1|1|1'; do
   assert_contains "media ctl: status combo $combo" 'mediaportal=' "$out"
   assert_not_contains "media ctl: no wizard combo $combo" 'Выбор транспортов' "$out"
 done
+# ── Second review: setdomain keeps Media Portal, ACME and fallback ──────────
+printf '\n=== setdomain with Media Portal ===\n'
+SD_STUB="$SCRATCH/setdomain-stub"; SD_LOG="$SCRATCH/setdomain-syscall.log"
+SD_AVAIL="$SCRATCH/nginx/sd-available"; SD_ENABLED="$SCRATCH/nginx/sd-enabled"
+SD_LE="$SCRATCH/le-live"; SD_WEB="$SCRATCH/sd-webroot"
+mkdir -p "$SD_STUB" "$SD_AVAIL" "$SD_ENABLED" "$SD_LE" "$SD_WEB" "$ETC/tls"
+: > "$SD_LOG"
+cat > "$SD_STUB/systemctl" <<EOF2
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SD_LOG"
+case "\$1 \$2" in
+  "is-active nginx") exit 0 ;;
+  "is-active xray")  exit 0 ;;
+esac
+exit 0
+EOF2
+cat > "$SD_STUB/nginx" <<'EOF2'
+#!/bin/bash
+exit 0
+EOF2
+cat > "$SD_STUB/xray" <<EOF2
+#!/bin/bash
+printf 'xray %s\n' "\$*" >> "$SD_LOG"
+exit 0
+EOF2
+cat > "$SD_STUB/install" <<'EOF2'
+#!/bin/bash
+while [ "$#" -gt 1 ]; do src="$1"; shift; done
+cp "$src" "$1" 2>/dev/null || exit 1
+exit 0
+EOF2
+cat > "$SD_STUB/certbot" <<'EOF2'
+#!/bin/bash
+exit 0
+EOF2
+cat > "$SD_STUB/fake-python" <<'EOF2'
+#!/bin/bash
+printf '203.0.113.5\n'
+EOF2
+chmod +x "$SD_STUB"/*
+printf '203.0.113.5\n' > "$ETC/server-address"
+printf 'sub.example.com\n' > "$SCRATCH/no-subs"
+printf 'CERT\n' > "$ETC/tls/fullchain.pem"; printf 'KEY\n' > "$ETC/tls/privkey.pem"
+users_hash_sd=$(sha256sum "$USERS_FILE" | cut -d' ' -f1)
+subs_hash_sd=$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d' ' -f1)
+
+run_ctl_sd() {
+  PATH="$(shell_path "$SD_STUB"):$STUB_PATH:$PATH" USERS_FILE="$USERS_FILE" SETTINGS_FILE="$SETTINGS_FILE" \
+  CONFIG_FILE="$CONFIG_FILE" XRAY_ETC="$ETC" PY_BIN="$SD_STUB/fake-python" \
+  NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
+  ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
+  MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
+  bash "$BIN/xrayctl" "$@" 2>&1
+}
+
+for sd_mode in tls reality xhttp; do
+  case "$sd_mode" in
+    tls)     sdt=1; sdx=0; sdsec=tls ;;
+    reality) sdt=1; sdx=0; sdsec=reality ;;
+    xhttp)   sdt=0; sdx=1; sdsec=tls ;;
+  esac
+  printf 'sel_tcp: %s\nsel_xhttp: %s\nsel_hy2: 0\nsecurity: %s\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+      "$sdt" "$sdx" "$sdsec" "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+  MEDIA_ENABLED=1 SECURITY="$sdsec" PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 PLAN_HY2_PORT=0 \
+    DOMAIN=vpn.example.com CERT_FILE="$ETC/tls/fullchain.pem" KEY_FILE="$ETC/tls/privkey.pem" \
+    REALITY_PRIVATE=priv SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]' \
+    bash -c "source '$ETC/lib.sh'; gen_xray_config $sdt $sdx 0" >/dev/null 2>&1 || true
+  gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 1 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+  gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+  if [ "$sdsec" = reality ]; then
+    gen_mask_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 1 > "$SD_AVAIL/xray-mask" 2>/dev/null || true
+  fi
+  mkdir -p "$SD_LE/new.example.com"
+  printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
+  printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+  : > "$SD_LOG"
+  sd_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain)
+  assert_contains "setdomain $sd_mode: domain updated" 'Домен обновлён' "$sd_out"
+  assert_contains "setdomain $sd_mode: portal vhost new domain" 'new.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+  assert_contains "setdomain $sd_mode: ACME challenge kept" '/.well-known/acme-challenge/' "$(cat "$SD_AVAIL/xray-acme")"
+  assert_contains "setdomain $sd_mode: HTTPS redirect kept" 'return 301 https://$host$request_uri;' "$(cat "$SD_AVAIL/xray-acme")"
+  if [ "$sdsec" = reality ]; then
+    assert_contains "setdomain reality: mask new domain" 'new.example.com' "$(cat "$SD_AVAIL/xray-mask")"
+  fi
+  if [ "$sdsec" = tls ] && [ "$sdt" = 1 ]; then
+    assert_true "setdomain $sd_mode: fallback preserved" \
+      "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .settings.fallbacks[0].dest == 8080' "$CONFIG_FILE" >/dev/null 2>&1; echo $?)"
+  elif [ "$sdsec" = reality ]; then
+    assert_contains "setdomain reality: mask serves portal" 'try_files $uri $uri/ /index.html;' "$(cat "$SD_AVAIL/xray-mask")"
+  else
+    assert_eq "setdomain xhttp: no fallback" "0" \
+      "$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$CONFIG_FILE")"
+  fi
+  assert_contains "setdomain $sd_mode: nginx reloaded" 'reload nginx' "$(cat "$SD_LOG")"
+  assert_contains "setdomain $sd_mode: xray config tested" 'xray run -test' "$(cat "$SD_LOG")"
+done
+assert_eq "setdomain: users unchanged" "$users_hash_sd" "$(sha256sum "$USERS_FILE" | cut -d' ' -f1)"
+assert_eq "setdomain: subscriptions unchanged" "$subs_hash_sd" "$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d' ' -f1)"
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

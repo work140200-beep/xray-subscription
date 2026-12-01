@@ -192,11 +192,12 @@ gen_xray_config() {
     [[ -n "$clients_json" ]] || clients_json='[]'
     local filter
     filter=$(cat <<'JQEOF'
-def tc: (if $security == "tls" then {
+def tc($net): (if $security == "tls" then {
     certificates: [{certificateFile: $cert, keyFile: $key}],
     serverName: $domain,
     # Xray requires ALPN http/1.1 when TCP+TLS fallbacks are present.
-    alpn: (if $media == 1 then ["http/1.1"] else ["h2", "http/1.1"] end),
+    # XHTTP keeps the standard h2/http1.1 list.
+    alpn: (if $media == 1 and $net == "tcp" then ["http/1.1"] else ["h2", "http/1.1"] end),
     rejectUnknownSni: true,
     useSystemCA: false
   } else null end);
@@ -214,7 +215,7 @@ def stream($net; $flow):
   ({
     network: $net,
     security: $security,
-    tlsSettings: tc,
+    tlsSettings: tc($net),
     realitySettings: rc,
     xhttpSettings: (if $net == "xhttp" then {path: $path, host: $domain, mode: "auto"} else null end),
     tcpSettings: (if $net == "tcp" then {header: {type: "none"}} else null end)
@@ -1241,7 +1242,7 @@ gen_media_vhost() {
     cat <<NGINX_EOF
 server {
     listen 127.0.0.1:${MEDIA_HTTP_PORT};
-    server_name _;
+    server_name ${domain} _;
     root ${MEDIA_PORTAL_DIR};
     location / { try_files \$uri \$uri/ /index.html; }
 }
@@ -1341,7 +1342,7 @@ JQEOF
 }
 
 mediaportal_apply() {
-    local enable="$1" domain cert key mode public site link backup ok=0
+    local enable="$1" domain cert key mode public site link backup subs="" ok=0
     mode="${ACME_MODE:-own-nginx}"
     if [[ "$mode" == "existing-webroot" ]]; then
         core_err "Внешний веб-сервер не управляется проектом — медиапортал не включается автоматически."
@@ -1375,9 +1376,21 @@ mediaportal_apply() {
         settings_set media_portal 0 2>/dev/null || true
     fi
 
+    subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
     if have nginx; then
         nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после изменения медиапортала."; return 1; }
-        systemctl reload nginx >/dev/null 2>&1 || true
+        if systemctl is-active --quiet nginx 2>/dev/null; then
+            systemctl reload nginx >/dev/null 2>&1 \
+                || { core_err "Не удалось перезагрузить nginx после изменения медиапортала."; return 1; }
+        elif [[ "$enable" == 1 || -n "$subs" ]]; then
+            # Enable/start only when the site or subscriptions actually need it.
+            systemctl enable --now nginx >/dev/null 2>&1 \
+                || { core_err "Не удалось запустить nginx для медиапортала."; return 1; }
+        fi
+        if [[ "$enable" == 1 ]] && ! systemctl is-active --quiet nginx 2>/dev/null; then
+            core_err "nginx не активен после включения медиапортала."
+            return 1
+        fi
     fi
     if [[ -f "$CONFIG_FILE" ]]; then
         media_patch_xray_config "$enable" || return 1
@@ -1538,7 +1551,9 @@ service_status() {
 }
 
 start_selected_services() {
-    local rc=0 subs=""
+    local rc=0 subs="" media
+    media="${MEDIA_ENABLED:-}"
+    [[ -n "$media" ]] || media=$(settings_get media_portal 2>/dev/null || echo 0)
     if [[ "${SEL_TCP:-0}" == 1 || "${SEL_XHTTP:-0}" == 1 ]]; then
         systemctl enable --now xray >/dev/null 2>&1 || rc=1
     fi
@@ -1547,7 +1562,9 @@ start_selected_services() {
     fi
     subs="${SUBS_DOMAIN:-}"
     [[ -n "$subs" ]] || subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
-    if [[ -n "$subs" ]]; then
+    # Nginx is also required when only the Media Portal is enabled, even if
+    # no subscription domain is configured.
+    if [[ -n "$subs" || "$media" == 1 ]]; then
         systemctl enable --now nginx >/dev/null 2>&1 || rc=1
     fi
     service_status
@@ -1695,8 +1712,11 @@ SUBS_DOMAIN_FILE="${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}"
 NGINX_SUBS_SITE="${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}"
 HY2_CFG="${HY2_CONFIG_FILE:-/etc/hysteria/config.yaml}"
 XRAY_GROUP="${XRAY_GROUP:-xray}"
+XRAY_OWNER="${XRAY_OWNER:-root}"
 ACME_MODE=$(awk -F': ' '$1=="acme_mode"{print $2; exit}' "$SETTINGS" 2>/dev/null)
 [ -n "$ACME_MODE" ] || ACME_MODE=own-nginx
+MEDIA_PORTAL=$(awk -F': ' '$1=="media_portal"{print $2; exit}' "$SETTINGS" 2>/dev/null)
+[ -n "$MEDIA_PORTAL" ] || MEDIA_PORTAL=0
 WEB_SERVER=$(awk -F': ' '$1=="acme_webserver"{print $2; exit}' "$SETTINGS" 2>/dev/null)
 [ -n "$WEB_SERVER" ] || WEB_SERVER=nginx
 CERT_MANAGER=$(awk -F': ' '$1=="cert_manager"{print $2; exit}' "$SETTINGS" 2>/dev/null)
@@ -1790,8 +1810,8 @@ if [ -n "$vpn_domain" ] && [ -n "$subs_domain" ] && [ "$vpn_domain" = "$subs_dom
 fi
 if [ "$role" = "vpn" ]; then
     mkdir -p "$DEST"
-    install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST/fullchain.pem"
-    install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST/privkey.pem"
+    install -m 644 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST/fullchain.pem"
+    install -m 640 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST/privkey.pem"
     chmod 750 "$DEST"
     chmod 644 "$DEST/fullchain.pem"
     chmod 640 "$DEST/privkey.pem"
@@ -1800,14 +1820,20 @@ if [ "$role" = "vpn" ]; then
         systemctl restart xray >/dev/null 2>&1 || true
         systemctl is-active --quiet xray || { echo "xray не активен после продления" >&2; exit 1; }
     fi
+    # A renewed VPN certificate is also used by the Media Portal vhost. Reload
+    # only the installer-managed Nginx; external web servers are never touched.
+    if [ "$MEDIA_PORTAL" = 1 ] && [ "$CERT_MANAGER" = installer ] &&
+       [ "$ACME_MODE" = own-nginx ] && [ "$WEB_SERVER" = nginx ]; then
+        managed_web_reload "media-portal-renewal" || exit 1
+    fi
     if [ "$sel_hy2" = 1 ] && [ -f "$HY2_CFG" ] && grep -q "$DEST/fullchain.pem" "$HY2_CFG" 2>/dev/null; then
         systemctl restart hysteria-server >/dev/null 2>&1 || true
         systemctl is-active --quiet hysteria-server || { echo "hysteria-server не активен после продления" >&2; exit 1; }
     fi
     if [ "$shared" = 1 ]; then
         mkdir -p "$DEST_SUBS"
-        install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem"
-        install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem"
+        install -m 644 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem"
+        install -m 640 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem"
         chmod 750 "$DEST_SUBS"
         chmod 644 "$DEST_SUBS/fullchain.pem"
         chmod 640 "$DEST_SUBS/privkey.pem"
@@ -1831,8 +1857,8 @@ elif [ "$role" = "subs" ]; then
         echo "Подписки: внешний веб-сервер управляет сертификатом — копирование и reload не выполняются."
     else
         mkdir -p "$DEST_SUBS" || exit 1
-        install -m 644 -o root -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem" || exit 1
-        install -m 640 -o root -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem" || exit 1
+        install -m 644 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/fullchain.pem" "$DEST_SUBS/fullchain.pem" || exit 1
+        install -m 640 -o "$XRAY_OWNER" -g "$XRAY_GROUP" "$LIVE/privkey.pem" "$DEST_SUBS/privkey.pem" || exit 1
         chmod 750 "$DEST_SUBS"; chmod 644 "$DEST_SUBS/fullchain.pem"; chmod 640 "$DEST_SUBS/privkey.pem"
         case "$WEB_SERVER" in
           nginx)  managed_web_reload "subs-nginx" || exit 1 ;;
@@ -2107,6 +2133,10 @@ load_settings_from_file() {
     # existing-webroot mode); commands verify it before touching certbot.
     ACME_WEBROOT=$(settings_get acme_webroot); ACME_WEBROOT="${ACME_WEBROOT:-/var/www/xray-acme}"
     ACME_MODE=$(settings_get acme_mode); ACME_MODE="${ACME_MODE:-own-nginx}"
+    # Media Portal state must survive a new shell: sync_all_services() relies
+    # on this when regenerating Xray config after user/domain operations.
+    MEDIA_ENABLED=$(settings_get media_portal); MEDIA_ENABLED="${MEDIA_ENABLED:-0}"
+    export MEDIA_ENABLED
     SUBS_PORT=$(settings_get subs_port); SUBS_PORT="${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}}"
     [[ "$SUBS_PORT" =~ ^[0-9]+$ ]] && (( SUBS_PORT >= 1 && SUBS_PORT <= 65535 )) || SUBS_PORT=9443
 }

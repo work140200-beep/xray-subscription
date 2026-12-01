@@ -2533,8 +2533,149 @@ slice_media_portal() {
     assert_not_contains "media: disable never stops hysteria" 'systemctl stop hysteria-server' "$inst"
     rm -rf "$d"
 }
+# ─────────────────── SLICE 50: Media Portal second review fixes ─────────────
+slice_media_review2() {
+    hdr "SLICE 50 — settings reload, Nginx control, renewal, domain change"
+    local d; d=$(tmp_dir)
+    local stub="$d/stub" log="$d/syscall.log" cfg="$d/config.json"
+    local settings="$d/.settings" users="$d/users.json" site="$d/site"
+    mkdir -p "$stub" "$site" "$d/live/vpn.example.com" "$d/tls"
+    : > "$log"
+    cat > "$stub/systemctl" <<EOF2
+#!/bin/bash
+printf '%s\n' "\$*" >> "$log"
+if [ "\$1" = reload ] && [ "\$2" = nginx ] && [ "\${RELOAD_FAIL:-0}" = 1 ]; then exit 1; fi
+case "\$1 \$2 \$3" in
+  "is-active --quiet nginx") [ "\$(cat "$stub/nginx.state" 2>/dev/null)" = active ] || exit 1 ;;
+  "is-active --quiet xray")  [ "\${XRAY_ACTIVE:-active}" = active ] || exit 1 ;;
+  "enable --now nginx")      printf 'active\n' > "$stub/nginx.state" ;;
+esac
+exit 0
+EOF2
+    cat > "$stub/nginx" <<EOF2
+#!/bin/bash
+printf 'nginx %s\n' "\$*" >> "$log"
+[ "\$1" = -t ] && [ "\${NGINX_TEST_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF2
+    cat > "$stub/xray" <<EOF2
+#!/bin/bash
+printf 'xray %s\n' "\$*" >> "$log"
+exit 0
+EOF2
+    cat > "$stub/certbot" <<'EOF2'
+#!/bin/bash
+exit 0
+EOF2
+    chmod +x "$stub"/*
+    printf 'active\n' > "$stub/nginx.state"
+    local sp; sp=$(shell_path "$stub")
+    export PATH="$sp:$PATH" CONFIG_FILE="$cfg" USERS_FILE="$users" SETTINGS_FILE="$settings" \
+        MEDIA_PORTAL_DIR="$site" MEDIA_HTTP_PORT=8080 \
+        NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enabled"
+    mkdir -p "$d/avail" "$d/enabled"
+    printf '{"clients":[{"email":"main","uuid":"11111111-1111-4111-8111-111111111111","status":"active"}]}' > "$users"
+
+    # 1. Saved state is restored in a brand-new shell.
+    settings_set media_portal 1
+    MEDIA_ENABLED=0; load_settings_from_file
+    assert_eq "review2: media state restored on reload" "1" "$MEDIA_ENABLED"
+    settings_set media_portal 0
+    MEDIA_ENABLED=1; load_settings_from_file
+    assert_eq "review2: disabled state restored on reload" "0" "$MEDIA_ENABLED"
+
+    # 2. Xray config regeneration after user CRUD keeps the TLS fallback.
+    settings_set media_portal 1; settings_set sel_tcp 1; settings_set sel_xhttp 0
+    settings_set security tls; settings_set domain vpn.example.com
+    settings_set cert_file /etc/cert.pem; settings_set key_file /etc/key.pem
+    settings_set tcp_port 443; settings_set xhttp_port 8443; settings_set hy2_port 0
+    sync_all_services
+    assert_true "review2: fallback after initial sync" \
+        "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .settings.fallbacks[0].dest == 8080' "$cfg" >/dev/null 2>&1; echo $?)"
+    users_add "user1" "22222222-2222-4222-8222-222222222222"
+    sync_all_services
+    assert_true "review2: fallback after newuser" \
+        "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .settings.fallbacks[0].dest == 8080' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_eq "review2: newuser uuid preserved" "22222222-2222-4222-8222-222222222222" \
+        "$(jq -r '.clients[] | select(.email=="user1") | .uuid' "$users")"
+    users_remove "user1"
+    sync_all_services
+    assert_true "review2: fallback after rmuser" \
+        "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .settings.fallbacks[0].dest == 8080' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_eq "review2: main uuid preserved" "11111111-1111-4111-8111-111111111111" \
+        "$(jq -r '.clients[] | select(.email=="main") | .uuid' "$users")"
+
+    # 3. start_selected_services starts Nginx for the portal without subscriptions.
+    printf 'vpn.example.com\n' > "$d/subs-domain"
+    SUBS_DOMAIN_FILE="$d/no-subs" SEL_TCP=0 SEL_XHTTP=0 SEL_HY2=0 MEDIA_ENABLED=1 \
+        start_selected_services >/dev/null 2>&1
+    assert_contains "review2: portal starts nginx without subscriptions" 'enable --now nginx' "$(cat "$log")"
+    : > "$log"
+    SUBS_DOMAIN_FILE="$d/no-subs" SEL_TCP=0 SEL_XHTTP=0 SEL_HY2=0 MEDIA_ENABLED=0 \
+        start_selected_services >/dev/null 2>&1
+    assert_not_contains "review2: no nginx start without portal" 'enable --now nginx' "$(cat "$log")"
+
+    # 4. mediaportal_enable activates stopped Nginx; failed reload is not hidden.
+    : > "$log"; export RELOAD_FAIL=0; printf 'inactive\n' > "$stub/nginx.state"
+    settings_set media_portal 0; settings_set security tls
+    MEDIA_ENABLED=1 mediaportal_enable >/dev/null 2>&1
+    assert_eq "review2: enable starts stopped nginx" "0" "$?"
+    assert_contains "review2: enable used enable --now" 'enable --now nginx' "$(cat "$log")"
+    : > "$log"; export RELOAD_FAIL=1; printf 'active\n' > "$stub/nginx.state"
+    MEDIA_ENABLED=1 mediaportal_enable > "$d/enable.out" 2>&1
+    assert_false "review2: failed reload propagates" "$?"
+    assert_contains "review2: reload error reported" 'Не удалось перезагрузить nginx' "$(cat "$d/enable.out")"
+
+    # 5. Disabling the site never stops Nginx needed by subscriptions.
+    : > "$log"; export RELOAD_FAIL=0; printf 'active\n' > "$stub/nginx.state"
+    printf 'vpn.example.com\n' > "$d/subs-domain"
+    SUBS_DOMAIN_FILE="$d/subs-domain" MEDIA_ENABLED=1 mediaportal_disable >/dev/null 2>&1
+    assert_not_contains "review2: disable never stops nginx" 'stop nginx' "$(cat "$log")"
+    assert_contains "review2: disable still reloads managed nginx" 'reload nginx' "$(cat "$log")"
+
+    # 6. Certbot deploy hook reloads Nginx for REALITY and XHTTP-only portals.
+    gen_deploy_hook > "$d/hook.sh"; chmod +x "$d/hook.sh"
+    printf 'CERT\n' > "$d/live/vpn.example.com/fullchain.pem"
+    printf 'KEY\n' > "$d/live/vpn.example.com/privkey.pem"
+    local mode out rc
+    for mode in tls reality xhttp; do
+        case "$mode" in
+          tls)     st=1; sx=0; sec=tls ;;
+          reality) st=1; sx=0; sec=reality ;;
+          xhttp)   st=0; sx=1; sec=tls ;;
+        esac
+        printf 'domain: vpn.example.com\nxray_tls_domain: vpn.example.com\nmedia_portal: 1\nacme_mode: own-nginx\nacme_webserver: nginx\ncert_manager: installer\nsel_tcp: %s\nsel_xhttp: %s\nsel_hy2: 0\n' \
+            "$st" "$sx" > "$settings"
+        : > "$log"; export NGINX_ACTIVE=active RELOAD_FAIL=0
+        out=$(XRAY_SETTINGS="$settings" XRAY_TLS_DIR="$d/tls" XRAY_SUBS_TLS_DIR="$d/subs-tls" \
+            SUBS_DOMAIN_FILE="$d/no-subs" RENEWED_LINEAGE="$d/live/vpn.example.com" \
+            XRAY_OWNER="$(id -un)" XRAY_GROUP="$(id -g)" \
+            RENEWED_DOMAINS="vpn.example.com" PATH="$sp:$PATH" sh "$d/hook.sh" 2>&1); rc=$?
+        assert_eq "review2: renewal hook rc $mode" "0" "$rc"
+        assert_contains "review2: renewal reloads portal nginx $mode" 'reload nginx: OK (media-portal-renewal)' "$out"
+        assert_contains "review2: renewal ran nginx -t $mode" 'nginx -t' "$(cat "$log")"
+    done
+
+    # 7. XHTTP ALPN stays h2/http1.1 even with the portal enabled.
+    MEDIA_ENABLED=1 SECURITY=tls PLAN_TCP_PORT=0 PLAN_XHTTP_PORT=8443 PLAN_HY2_PORT=0 \
+        DOMAIN=vpn.example.com CERT_FILE=/etc/cert.pem KEY_FILE=/etc/key.pem \
+        gen_xray_config 0 1 0
+    assert_true "review2: XHTTP ALPN h2+http/1.1" \
+        "$(jq -e '[.inbounds[] | select(.tag=="vless-xhttp") | .streamSettings.tlsSettings.alpn] == [["h2","http/1.1"]]' "$cfg" >/dev/null 2>&1; echo $?)"
+    assert_eq "review2: XHTTP has no fallback" "0" \
+        "$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$cfg")"
+
+    # 8. Wizard reserves MEDIA_HTTP_PORT and setdomain rebuilds managed vhosts.
+    local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
+    assert_contains "review2: wizard checks 8080 conflict" 'зарезервирован локальным Media Portal' "$inst"
+    assert_contains "review2: setdomain rebuilds portal vhost" 'gen_media_vhost "$domain"' "$inst"
+    assert_contains "review2: setdomain rebuilds REALITY vhost" 'gen_mask_vhost "$domain"' "$inst"
+    assert_contains "review2: setdomain validates nginx" 'nginx -t' "$inst"
+    assert_contains "review2: setdomain validates xray" 'xray run -test' "$inst"
+    rm -rf "$d"
+}
 case "$SLICE" in
-    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal ;;
+    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal; slice_media_review2 ;;
     selection) slice_selection ;;
     users)    slice_users ;;
     config)   slice_config ;;
@@ -2584,6 +2725,7 @@ case "$SLICE" in
     v8menu)   slice_v8_main_menu ;;
     v8hy2)    slice_v8_hy2_cascade ;;
     media)    slice_media_portal ;;
+    review2)  slice_media_review2 ;;
     *) echo "unknown slice: $SLICE" >&2; exit 2 ;;
 esac
 

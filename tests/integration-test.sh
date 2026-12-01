@@ -9,6 +9,10 @@ CORE="$ROOT/xray-core.sh"
 # Portable scratch + tool discovery. No user-specific absolute paths: works on
 # Ubuntu/GitHub Actions and on MSYS (where TMPDIR=/tmp maps to the OS temp dir).
 : "${TMPDIR:=/tmp}"
+# On MSYS/Git-for-Windows `ln -s` silently COPIES the target instead of creating
+# a symlink, which would disable every [[ -L ]] / readlink assertion below
+# (rollback tests must see real symlink semantics, exactly like on Linux).
+export MSYS=winsymlinks:nativestrict
 # Native Windows binaries (python3.exe) need a Windows path; POSIX shells need a shell path.
 host_path() {
     if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
@@ -804,6 +808,8 @@ assert_contains "sub: Profile-Title added to managed vhost" 'add_header Profile-
 assert_eq "sub: foreign vhost untouched" "$foreign_hash" "$(sha256sum "$FOREIGN_VHOST" | cut -d' ' -f1)"
 out2=$(NGINX_SUBS_SITE="$MANAGED_VHOST" run_ctl subscription list 2>&1)
 assert_eq "sub: header insertion idempotent" "1" "$(grep -c 'Profile-Title' "$MANAGED_VHOST")"
+assert_contains "sub: idempotent rerun still lists subscriptions" '://' "$out2"
+assert_eq "sub: idempotent rerun succeeds" "0" "$(NGINX_SUBS_SITE="$MANAGED_VHOST" run_ctl subscription list >/dev/null 2>&1; echo $?)"
 
 # ── Home Media Portal xrayctl commands (safe, idempotent) ───────────────────
 printf '\n=== xrayctl mediaportal ===\n'
@@ -878,6 +884,12 @@ for combo in '1|0|0' '0|1|0' '0|0|1' '1|1|0' '1|0|1' '0|1|1' '1|1|1'; do
   assert_not_contains "media ctl: no wizard combo $combo" 'Выбор транспортов' "$out"
 done
 # ── Second review: setdomain keeps Media Portal, ACME and fallback ──────────
+# sd_last_snap prints "RELOAD id=... acme=<contents> site=<target>" of the LAST
+# reload. Plain grep+tail: an awk state machine silently returned nothing when
+# the snapshot block was followed by other log lines.
+sd_last_snap() {
+    grep -E '^(RELOAD id=|acme=|site=)' "$SD_LOG" 2>/dev/null | tail -3 | tr '\n' ' '
+}
 printf '\n=== setdomain with Media Portal ===\n'
 SD_STUB="$SCRATCH/setdomain-stub"; SD_LOG="$SCRATCH/setdomain-syscall.log"
 SD_AVAIL="$SCRATCH/nginx/sd-available"; SD_ENABLED="$SCRATCH/nginx/sd-enabled"
@@ -886,11 +898,22 @@ mkdir -p "$SD_STUB" "$SD_AVAIL" "$SD_ENABLED" "$SD_LE" "$SD_WEB" "$ETC/tls"
 : > "$SD_LOG"
 cat > "$SD_STUB/systemctl" <<EOF2
 #!/bin/bash
+# Every reload records what Nginx would LOAD at that moment: the ACME vhost
+# contents and the symlink target, not just the certificate file.
+sd_snap() {
+  local id="\$1"
+  {
+    printf 'RELOAD id=%s\n' "\$id"
+    printf 'acme='; sed 's/[[:space:]]*\$//' 2>/dev/null < "$SD_AVAIL/xray-acme" | grep -v '^\$' | tr '\n' '|'
+    printf '\nsite='; readlink "$SD_ENABLED/xray-acme" 2>/dev/null || printf 'absent'
+    printf '\n'
+  } >> "$SD_LOG"
+}
 if [ "\$1" = reload ] && [ "\$2" = nginx ]; then
   if grep -q 'NEW-CERT' "\$ROOT_DIR/tls/fullchain.pem" 2>/dev/null; then
-    printf 'reload nginx cert=NEW-CERT\n' >> "$SD_LOG"
+    printf 'reload nginx cert=NEW-CERT\n' >> "$SD_LOG"; sd_snap NEW
   else
-    printf 'reload nginx cert=OLD-CERT\n' >> "$SD_LOG"
+    printf 'reload nginx cert=OLD-CERT\n' >> "$SD_LOG"; sd_snap OLD
   fi
 else
   printf '%s\n' "\$*" >> "$SD_LOG"
@@ -1022,7 +1045,8 @@ ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
 gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
 ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
 acme_before=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
-acme_link_before=$(readlink "$SD_ENABLED/xray-acme" 2>/dev/null || echo absent)
+acme_target_before=$(readlink "$SD_ENABLED/xray-acme" 2>/dev/null || printf 'absent')
+acme_link_before="$acme_target_before"
 : > "$SD_LOG"; export SD_CERTBOT_FAIL=1
 sd_certbot_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_certbot_rc=$?
 unset SD_CERTBOT_FAIL
@@ -1034,6 +1058,9 @@ assert_contains "setdomain certbot-fail: cert restored" 'OLD-CERT' "$(cat "$ETC/
 assert_contains "setdomain certbot-fail: key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
 assert_contains "setdomain certbot-fail: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
 assert_contains "setdomain certbot-fail: portal vhost old domain" 'vpn.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+assert_contains "setdomain certbot-fail: last reload loads old ACME vhost" 'vpn.example.com' "$(sd_last_snap)"
+assert_not_contains "setdomain certbot-fail: last reload not new ACME vhost" 'new.example.com' "$(sd_last_snap)"
+assert_contains "setdomain certbot-fail: last reload uses original symlink" "site=$acme_target_before" "$(sd_last_snap)"
 
 # Rollback on the SECOND nginx -t: certificates were already installed.
 printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
@@ -1074,6 +1101,7 @@ assert_false "setdomain hy2-only: failure returned" "$sd_hy2_rc"
 assert_eq "setdomain hy2-only: no Xray config created" "no" "$([[ -f "$HY2_ONLY_CFG" ]] && echo yes || echo no)"
 assert_contains "setdomain hy2-only: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
 assert_contains "setdomain hy2-only: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+assert_contains "setdomain hy2-only: nginx error explained" 'nginx -t провалился' "$sd_hy2_out"
 # Rollback must recreate nothing that was absent before the operation.
 # Case A: server-address absent, Xray config and .settings present.
 printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
@@ -1089,6 +1117,7 @@ sd_absent_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_absent_rc
 unset SD_NGINX_FAIL_AT
 assert_false "setdomain absent-files: failure returned" "$sd_absent_rc"
 assert_contains "setdomain absent-files: error explained" 'nginx -t провалился' "$sd_absent_out"
+assert_eq "setdomain absent-files: server-address was absent before" "yes" "$server_address_absent_before"
 assert_eq "setdomain absent-files: no server-address created" "no" "$([[ -f "$ETC/server-address" ]] && echo yes || echo no)"
 assert_contains "setdomain absent-files: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
 assert_contains "setdomain absent-files: key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
@@ -1101,8 +1130,104 @@ SD_SETTINGS_SAVE3="$SETTINGS_FILE"; SETTINGS_FILE="$SD_ABSENT_SETTINGS"
 sd_nosettings_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain 2>&1); sd_nosettings_rc=$?
 SETTINGS_FILE="$SD_SETTINGS_SAVE3"
 assert_false "setdomain no-settings: failure returned" "$sd_nosettings_rc"
+# Without .settings the ACME webroot is unknown, so the command must stop on the
+# webroot check — still an explained failure, not a silent one.
+assert_contains "setdomain no-settings: error explained" 'webroot' "$sd_nosettings_out"
 assert_eq "setdomain no-settings: settings not created" "no" "$([[ -f "$SD_ABSENT_SETTINGS" ]] && echo yes || echo no)"
 assert_eq "setdomain no-settings: no server-address created" "no" "$([[ -f "$ETC/server-address" ]] && echo yes || echo no)"
+# --- Review 3, Case A: Media Portal DISABLED, own-nginx, Certbot fails ------
+printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 0\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 0 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+acme_hash_a=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
+acme_tgt_a=$(readlink "$SD_ENABLED/xray-acme")
+mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
+printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1; echo 0 > "$SCRATCH/sd-nginx-t.count"
+sd_a_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_a_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback A: failure returned" "$sd_a_rc"
+assert_contains "rollback A: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_a_out"
+assert_eq "rollback A: ACME vhost restored" "$acme_hash_a" "$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)"
+assert_eq "rollback A: ACME symlink restored" "$acme_tgt_a" "$(readlink "$SD_ENABLED/xray-acme")"
+assert_contains "rollback A: nginx reloaded back to old ACME vhost" 'reload nginx cert=OLD-CERT' "$(cat "$SD_LOG")"
+assert_contains "rollback A: last snapshot is old domain" 'vpn.example.com' "$(sd_last_snap)"
+assert_not_contains "rollback A: last snapshot not new domain" 'new.example.com' "$(sd_last_snap)"
+
+# --- Review 3, Case B: ACME vhost+symlink absent before the transaction -----
+sed -i 's/^media_portal: .*/media_portal: 0/' "$SETTINGS_FILE"
+rm -f "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1; echo 0 > "$SCRATCH/sd-nginx-t.count"
+sd_b_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_b_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback B: failure returned" "$sd_b_rc"
+assert_contains "rollback B: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_b_out"
+assert_eq "rollback B: created vhost removed" "no" "$([[ -f "$SD_AVAIL/xray-acme" ]] && echo yes || echo no)"
+assert_eq "rollback B: created symlink removed" "no" "$([[ -L "$SD_ENABLED/xray-acme" ]] && echo yes || echo no)"
+assert_contains "rollback B: nginx reloaded with restored state" 'reload nginx cert=OLD-CERT' "$(cat "$SD_LOG")"
+assert_not_contains "rollback B: last snapshot has no temporary vhost" 'new.example.com' "$(sd_last_snap)"
+
+# --- Review 3, Case C: symlink had a NON-DEFAULT target ---------------------
+SD_ODD_SITE="$SD_AVAIL/odd-target.conf"
+printf 'ODD-TARGET\n' > "$SD_ODD_SITE"
+ln -sfn "$SD_ODD_SITE" "$SD_ENABLED/xray-acme"
+# Compare against readlink: MSYS reports the canonical (/tmp/…) form of the
+# target while the shell variable keeps the C:/ form used to create the link.
+acme_odd_target=$(readlink "$SD_ENABLED/xray-acme")
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1; echo 0 > "$SCRATCH/sd-nginx-t.count"
+sd_c_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_c_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback C: failure returned" "$sd_c_rc"
+assert_contains "rollback C: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_c_out"
+assert_eq "rollback C: original symlink target restored" "$acme_odd_target" "$(readlink "$SD_ENABLED/xray-acme")"
+assert_contains "rollback C: last reload used original target" "site=$acme_odd_target" "$(sd_last_snap)"
+
+# --- Review 3, Case D: nginx -t fails during rollback ------------------------
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 1 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+acme_hash_d=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
+rm -f "$SD_AVAIL/xray-mask"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+# Rollback-time nginx -t failure is driven by a dedicated counter file.
+cat > "$SD_STUB/nginx" <<EOF2
+#!/bin/bash
+if [ "\$1" = -t ]; then
+  N=\$(cat "$SCRATCH/rt-nginx-t.count" 2>/dev/null || echo 0)
+  N=\$((N + 1)); echo "\$N" > "$SCRATCH/rt-nginx-t.count"
+  if [ "\$N" = "\${RT_NGINX_FAIL_AT:-0}" ]; then exit 1; fi
+fi
+exit 0
+EOF2
+chmod +x "$SD_STUB/nginx"
+echo 0 > "$SCRATCH/rt-nginx-t.count"
+# 1st nginx -t = refresh_acme_vhost, 2nd = the one inside sd_restore().
+export RT_NGINX_FAIL_AT=2
+sd_d_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_d_rc=$?
+unset RT_NGINX_FAIL_AT
+# Restore the normal stub used by earlier scenarios.
+cat > "$SD_STUB/nginx" <<EOF2
+#!/bin/bash
+if [ "\$1" = -t ]; then
+  N=\$(cat "\${SD_NGINX_T_FILE:-$SCRATCH/sd-nginx-t.count}" 2>/dev/null || echo 0)
+  N=\$((N + 1)); echo "\$N" > "\${SD_NGINX_T_FILE:-$SCRATCH/sd-nginx-t.count}"
+  if [ "\$N" = "\${SD_NGINX_FAIL_AT:-0}" ]; then exit 1; fi
+fi
+exit 0
+EOF2
+chmod +x "$SD_STUB/nginx"
+assert_false "rollback D: failure returned" "$sd_d_rc"
+assert_contains "rollback D: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_d_out"
+assert_contains "rollback D: partial rollback reported" 'partial rollback' "$sd_d_out"
+assert_eq "rollback D: old vhost restored" "$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)" "$acme_hash_d"
+assert_eq "rollback D: absent mask still absent" "no" "$([[ -f "$SD_AVAIL/xray-mask" ]] && echo yes || echo no)"
+assert_contains "rollback D: cert still old" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

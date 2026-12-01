@@ -3771,6 +3771,10 @@ case "$cmd" in
     SD_CONFIG_BACKUP=""; SD_ADDRESS_BACKUP=""
     SD_HAVE_CERT=0; SD_HAVE_KEY=0; SD_HAVE_SETTINGS=0
     SD_CERT_BACKUP=""; SD_KEY_BACKUP=""; SD_SETTINGS_BACKUP=""
+    # Set to 1 only when refresh_acme_vhost() really reloaded managed Nginx.
+    # The rollback must reload again even if the restored state removes every
+    # file we created (case B): Nginx is then still running a deleted vhost.
+    SD_NGINX_TOUCHED=0
 
     if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp) || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
     if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp) || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
@@ -3789,6 +3793,7 @@ case "$cmd" in
     }
     sd_restore() {
         local had_cert="$SD_HAVE_CERT" had_key="$SD_HAVE_KEY"
+        # ---- 1. Filesystem state must be fully restored BEFORE any reload ----
         [[ "$had_cert" == 1 ]] && cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null || true
         [[ "$had_key" == 1 ]] && cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" 2>/dev/null || true
         [[ "$SD_HAVE_MEDIA" == 1 ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" 2>/dev/null || true
@@ -3802,14 +3807,6 @@ case "$cmd" in
             && cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || true
         [[ "$SD_HAVE_ADDRESS" == 1 ]] || rm -f "$ROOT_DIR/server-address"
         [[ "$SD_HAVE_SETTINGS" == 1 ]] || rm -f "$SETTINGS_FILE"
-        # Only Nginx is touched, and only in own-nginx mode; mode == existing
-        # webroot keeps full ownership outside the installer.
-        if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]] \
-           && have nginx && [[ -f "$SD_ACME_SITE" || "$SD_HAVE_ACME" == 1 ]]; then
-            nginx -t >/dev/null 2>&1 || return 1
-            systemctl reload nginx >/dev/null 2>&1 || return 1
-            systemctl is-active --quiet nginx || return 1
-        fi
         # Files that did not exist must NOT be recreated by the rollback.
         [[ "$SD_HAVE_MEDIA" == 1 ]] || rm -f "$SD_MEDIA_SITE"
         [[ "$SD_HAVE_MASK" == 1 ]] || rm -f "$SD_MASK_SITE"
@@ -3820,6 +3817,24 @@ case "$cmd" in
         [[ "$SD_HAVE_MEDIA_LINK" == 1 ]] && sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_TARGET" || rm -f "$SD_MEDIA_LINK"
         [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_TARGET" || rm -f "$SD_MASK_LINK"
         [[ "$SD_HAVE_ACME_LINK" == 1 ]] && sd_link "$SD_ACME_LINK" "$SD_ACME_TARGET" || rm -f "$SD_ACME_LINK"
+
+        # ---- 2. Only now bring the ACTIVE configuration back in sync ----------
+        # Condition: managed Nginx was actually reloaded by this transaction
+        # (refresh_acme_vhost reloads even when Media Portal is disabled), and
+        # only in own-nginx mode. existing-webroot keeps full ownership outside us.
+        if [[ "$SD_NGINX_TOUCHED" == 1 && "$ACME_MODE" == "own-nginx" ]] && have nginx; then
+            if ! nginx -t >/dev/null 2>&1; then
+                # Rollback on disk is already complete; report only the failure.
+                return 1
+            fi
+            if ! systemctl reload nginx >/dev/null 2>&1; then
+                return 1
+            fi
+            if ! systemctl is-active --quiet nginx; then
+                return 1
+            fi
+        fi
+        return 0
     }
     sd_fail() { local msg="$1"; if ! sd_restore; then die "$msg (partial rollback: check vhosts and Nginx)"; fi; die "$msg"; }
 
@@ -3828,9 +3843,10 @@ case "$cmd" in
     # HTTPS redirect and the ACME challenge survive a domain change.
     if [[ "$ACME_MODE" == "existing-webroot" ]]; then
         verify_existing_webroot "$ACME_WEBROOT" "$domain" || sd_fail "HTTP-01 недоступен для $domain в существующем webroot."
+    elif refresh_acme_vhost "$domain" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$domain}" "$ACME_MODE"; then
+        SD_NGINX_TOUCHED=1
     else
-        refresh_acme_vhost "$domain" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$domain}" "$ACME_MODE" \
-            || sd_fail "Не удалось обновить ACME vhost для $domain."
+        sd_fail "Не удалось обновить ACME vhost для $domain."
     fi
 
     # 1. New certificate. Failures here restore the ACME vhost/symlink too.

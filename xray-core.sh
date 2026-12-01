@@ -1234,6 +1234,23 @@ PORTAL_ASSETS_POSTER_DRIVE_SVG
     return 0
 }
 
+# Pick a free TCP port that is neither reserved by the portal/subscriptions
+# nor by another selected inbound nor already bound on the host.
+suggest_free_port() {
+    local used=" $* " p
+    for p in 9443 8443 10443 11443 20443 30443 44443 54443 64443; do
+        [[ "$used" == *" $p "* ]] && continue
+        if declare -F port_in_use >/dev/null 2>&1; then
+            port_in_use tcp "$p" >/dev/null 2>&1 && continue
+        elif command -v ss >/dev/null 2>&1; then
+            ss -lnt 2>/dev/null | grep -Eq ":${p}[[:space:]]" && continue
+        fi
+        printf '%s' "$p"
+        return 0
+    done
+    return 1
+}
+
 # ── Home Media Portal: Nginx vhosts and safe management ──────────────────────
 # Local fallback listener (plain HTTP) and optional public HTTPS listener.
 # Public 443 is added only when no VLESS TCP inbound owns it.

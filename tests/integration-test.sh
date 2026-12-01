@@ -886,15 +886,31 @@ mkdir -p "$SD_STUB" "$SD_AVAIL" "$SD_ENABLED" "$SD_LE" "$SD_WEB" "$ETC/tls"
 : > "$SD_LOG"
 cat > "$SD_STUB/systemctl" <<EOF2
 #!/bin/bash
-printf '%s\n' "\$*" >> "$SD_LOG"
+if [ "\$1" = reload ] && [ "\$2" = nginx ]; then
+  if grep -q 'NEW-CERT' "\$ROOT_DIR/tls/fullchain.pem" 2>/dev/null; then
+    printf 'reload nginx cert=NEW-CERT\n' >> "$SD_LOG"
+  else
+    printf 'reload nginx cert=OLD-CERT\n' >> "$SD_LOG"
+  fi
+else
+  printf '%s\n' "\$*" >> "$SD_LOG"
+fi
 case "\$1 \$2" in
   "is-active nginx") exit 0 ;;
   "is-active xray")  exit 0 ;;
 esac
 exit 0
 EOF2
-cat > "$SD_STUB/nginx" <<'EOF2'
+cat > "$SD_STUB/nginx" <<EOF2
 #!/bin/bash
+if [ "\$1" = -t ] && [ "\${SD_NGINX_FAIL:-0}" = 1 ]; then exit 1; fi
+if [ "\$1" = reload ] && [ "\$2" = nginx ]; then
+  if grep -q 'NEW-CERT' "\$ROOT_DIR/tls/fullchain.pem" 2>/dev/null; then
+    printf 'reload nginx cert=NEW-CERT\n' >> "$SD_LOG"
+  else
+    printf 'reload nginx cert=OLD-CERT\n' >> "$SD_LOG"
+  fi
+fi
 exit 0
 EOF2
 cat > "$SD_STUB/xray" <<EOF2
@@ -925,7 +941,7 @@ subs_hash_sd=$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d
 
 run_ctl_sd() {
   PATH="$(shell_path "$SD_STUB"):$STUB_PATH:$PATH" USERS_FILE="$USERS_FILE" SETTINGS_FILE="$SETTINGS_FILE" \
-  CONFIG_FILE="$CONFIG_FILE" XRAY_ETC="$ETC" PY_BIN="$SD_STUB/fake-python" \
+  CONFIG_FILE="$CONFIG_FILE" XRAY_ETC="$ETC" ROOT_DIR="$ETC" PY_BIN="$SD_STUB/fake-python" \
   NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
   ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
   MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
@@ -970,9 +986,24 @@ for sd_mode in tls reality xhttp; do
     assert_eq "setdomain xhttp: no fallback" "0" \
       "$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$CONFIG_FILE")"
   fi
-  assert_contains "setdomain $sd_mode: nginx reloaded" 'reload nginx' "$(cat "$SD_LOG")"
+  sd_last_reload=$(grep 'reload nginx cert=' "$SD_LOG" 2>/dev/null | tail -1)
+  assert_contains "setdomain $sd_mode: last reload uses new certificate" 'cert=NEW-CERT' "$sd_last_reload"
   assert_contains "setdomain $sd_mode: xray config tested" 'xray run -test' "$(cat "$SD_LOG")"
 done
+# Rollback on failed nginx -t: previous certificate, vhost and settings return.
+printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+export SD_NGINX_FAIL=1
+sd_fail_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_fail_rc=$?
+unset SD_NGINX_FAIL
+assert_false "setdomain rollback: failure returned" "$sd_fail_rc"
+assert_contains "setdomain rollback: error explained" 'nginx -t провалился' "$sd_fail_out"
+assert_contains "setdomain rollback: old cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "setdomain rollback: old key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_contains "setdomain rollback: old vhost restored" 'vpn.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+assert_contains "setdomain rollback: old domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
 assert_eq "setdomain: users unchanged" "$users_hash_sd" "$(sha256sum "$USERS_FILE" | cut -d' ' -f1)"
 assert_eq "setdomain: subscriptions unchanged" "$subs_hash_sd" "$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d' ' -f1)"
 printf '\n========================================\n'

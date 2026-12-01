@@ -2667,11 +2667,21 @@ EOF2
 
     # 8. Wizard reserves MEDIA_HTTP_PORT and setdomain rebuilds managed vhosts.
     local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
-    assert_contains "review2: wizard checks 8080 conflict" 'зарезервирован локальным Media Portal' "$inst"
+    assert_contains "review2: wizard checks 8080 conflict" 'уже используется (Media Portal=' "$inst"
     assert_contains "review2: setdomain rebuilds portal vhost" 'gen_media_vhost "$domain"' "$inst"
     assert_contains "review2: setdomain rebuilds REALITY vhost" 'gen_mask_vhost "$domain"' "$inst"
     assert_contains "review2: setdomain validates nginx" 'nginx -t' "$inst"
     assert_contains "review2: setdomain validates xray" 'xray run -test' "$inst"
+
+    # Port reservation: subscriptions (9443) and portal (8080) are both
+    # excluded, and an actually busy candidate is skipped.
+    assert_contains "review2: wizard uses free-port helper" 'suggest_free_port' "$inst"
+    port_in_use() { local p="$2"; [[ "$p" == 8443 ]] && return 0; return 1; }
+    local free_port; free_port=$(suggest_free_port 8080 9443 8080 0)
+    assert_not_contains "review2: free port is not portal port" '8080' "$free_port"
+    assert_not_contains "review2: free port is not subscription port" '9443' "$free_port"
+    assert_not_contains "review2: free port is not busy 8443" '8443' "$free_port"
+    assert_contains "review2: free port is 10443" '10443' "$free_port"
     rm -rf "$d"
 }
 case "$SLICE" in

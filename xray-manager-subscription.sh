@@ -1559,6 +1559,23 @@ PORTAL_ASSETS_POSTER_DRIVE_SVG
     return 0
 }
 
+# Pick a free TCP port that is neither reserved by the portal/subscriptions
+# nor by another selected inbound nor already bound on the host.
+suggest_free_port() {
+    local used=" $* " p
+    for p in 9443 8443 10443 11443 20443 30443 44443 54443 64443; do
+        [[ "$used" == *" $p "* ]] && continue
+        if declare -F port_in_use >/dev/null 2>&1; then
+            port_in_use tcp "$p" >/dev/null 2>&1 && continue
+        elif command -v ss >/dev/null 2>&1; then
+            ss -lnt 2>/dev/null | grep -Eq ":${p}[[:space:]]" && continue
+        fi
+        printf '%s' "$p"
+        return 0
+    done
+    return 1
+}
+
 # ── Home Media Portal: Nginx vhosts and safe management ──────────────────────
 # Local fallback listener (plain HTTP) and optional public HTTPS listener.
 # Public 443 is added only when no VLESS TCP inbound owns it.
@@ -3133,19 +3150,24 @@ if [[ "$MEDIA_ENABLED" == 1 && "$SEL_XHTTP" == 1 && "$SEL_TCP" == 0 && "$XHTTP_P
     note "XHTTP-порт изменён на $XHTTP_PORT. Ссылки VLESS будут сгенерированы с этим портом."
 fi
 
-# The local Media Portal listener owns 8080/tcp. Reject any Xray TCP inbound
-# on that port before making changes and offer a safe alternative.
+# The local Media Portal listener owns MEDIA_HTTP_PORT; subscriptions own
+# SUBS_PORT. Neither may collide with any selected Xray TCP inbound, and the
+# suggested replacement must itself be free.
+SUBS_PORT="${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}}"
 if [[ "$MEDIA_ENABLED" == 1 ]]; then
     for p in "$TCP_PORT" "$XHTTP_PORT"; do
-        [[ "$p" == 0 || "$p" != "${MEDIA_HTTP_PORT:-8080}" ]] && continue
+        [[ "$p" == 0 ]] && continue
+        if [[ "$p" != "${MEDIA_HTTP_PORT:-8080}" && "$p" != "$SUBS_PORT" ]]; then continue; fi
         note ""
-        note "ВНИМАНИЕ: порт ${MEDIA_HTTP_PORT:-8080}/tcp зарезервирован локальным Media Portal."
-        note "Выбранный Xray-порт $p конфликтует с сайтом."
-        read -rp "Использовать для этого входа порт 9443? [Y/n]: " fix_ans
+        note "ВНИМАНИЕ: порт $p/tcp уже используется (Media Portal=${MEDIA_HTTP_PORT:-8080}, подписки=$SUBS_PORT)."
+        note "Выбранный Xray-вход конфликтует с этим портом."
+        newp=$(suggest_free_port "${MEDIA_HTTP_PORT:-8080}" "$SUBS_PORT" "$TCP_PORT" "$XHTTP_PORT") \
+            || die "Не удалось найти свободный TCP-порт для Xray."
+        read -rp "Использовать для этого входа порт $newp? [Y/n]: " fix_ans
         if [[ "$fix_ans" == n || "$fix_ans" == N ]]; then
-            die "Конфликт портов: Xray TCP-вход=${MEDIA_HTTP_PORT:-8080} и Media Portal. Укажите другой порт."
+            die "Конфликт портов: Xray TCP-вход=$p. Укажите другой свободный порт."
         fi
-        if [[ "$p" == "$TCP_PORT" ]]; then TCP_PORT=9443; else XHTTP_PORT=9443; fi
+        if [[ "$p" == "$TCP_PORT" ]]; then TCP_PORT="$newp"; else XHTTP_PORT="$newp"; fi
         compute_port_plan "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2" "$TCP_PORT" "$XHTTP_PORT" "$HY2_PORT" \
             || die "${CORE_ERR:-Ошибка в портах.}"
         TCP_PORT="$PLAN_TCP_PORT"; XHTTP_PORT="$PLAN_XHTTP_PORT"; HY2_PORT="$PLAN_HY2_PORT"
@@ -3742,39 +3764,72 @@ case "$cmd" in
     fi
     certbot_certonly_run "$domain" "$(settings_get email)" "$ACME_WEBROOT" >/dev/null 2>&1 || die "Не удалось перевыпустить сертификат."
 
-    # Rebuild the installer-owned Media Portal / REALITY vhosts for the new
-    # domain, validate Nginx BEFORE applying, and restore on configtest error.
+    # Snapshot everything touched below. Any error before the final restart
+    # restores certificate, key, vhosts, settings and Xray config.
     SD_MEDIA_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
     SD_MASK_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask"
-    SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""
+    SD_CERT_BACKUP=""; SD_KEY_BACKUP=""; SD_SETTINGS_BACKUP=""; SD_ADDRESS_BACKUP=""
+    SD_CONFIG_BACKUP=""; SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""
+    SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."
+    SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."
+    cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."
+    cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."
+    SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."
+    cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."
+    SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."
+    cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" 2>/dev/null || true
+    SD_CONFIG_BACKUP=$(mktemp) || die "Не удалось создать бэкап конфигурации Xray."
+    [[ -f "$CONFIG_FILE" ]] && cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || true
+
+    sd_restore() {
+        [[ -n "$SD_CERT_BACKUP" && -f "$SD_CERT_BACKUP" ]] && cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" || true
+        [[ -n "$SD_KEY_BACKUP" && -f "$SD_KEY_BACKUP" ]] && cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" || true
+        [[ -n "$SD_SETTINGS_BACKUP" && -f "$SD_SETTINGS_BACKUP" ]] && cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" || true
+        [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]] && cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" || true
+        [[ -n "$SD_CONFIG_BACKUP" && -f "$SD_CONFIG_BACKUP" ]] && cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" || true
+        [[ -n "$SD_MEDIA_BACKUP" && -f "$SD_MEDIA_BACKUP" ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" || true
+        [[ -n "$SD_MASK_BACKUP" && -f "$SD_MASK_BACKUP" ]] && cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE" || true
+    }
+    sd_fail() { local msg="$1"; sd_restore; die "$msg"; }
+
+    # Prepare the new certificate/key in temp files, then install atomically.
+    SD_NEW_CERT=$(mktemp "$ROOT_DIR/tls/.fullchain.XXXXXX") || sd_fail "Не удалось подготовить сертификат."
+    SD_NEW_KEY=$(mktemp "$ROOT_DIR/tls/.privkey.XXXXXX") || sd_fail "Не удалось подготовить ключ."
+    cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/fullchain.pem" "$SD_NEW_CERT" || sd_fail "Новый сертификат не найден."
+    cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/privkey.pem" "$SD_NEW_KEY" || sd_fail "Новый ключ не найден."
+    chmod 644 "$SD_NEW_CERT"; chmod 640 "$SD_NEW_KEY"
+    id xray >/dev/null 2>&1 && { chgrp xray "$SD_NEW_CERT" "$SD_NEW_KEY" 2>/dev/null || true; }
+    mv -f "$SD_NEW_CERT" "$ROOT_DIR/tls/fullchain.pem" || sd_fail "Не удалось установить новый сертификат."
+    mv -f "$SD_NEW_KEY" "$ROOT_DIR/tls/privkey.pem" || sd_fail "Не удалось установить новый ключ."
+
+    # Now regenerate managed vhosts — they point at the freshly installed cert.
     if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
         [[ -f "$SD_MEDIA_SITE" ]] && { SD_MEDIA_BACKUP=$(mktemp); cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP"; }
         SD_PUBLIC=0; [[ "$SEL_TCP" != 1 ]] && SD_PUBLIC=1
         gen_media_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" "$SD_PUBLIC" \
-            > "$SD_MEDIA_SITE" || die "Не удалось обновить vhost медиапортала."
+            > "$SD_MEDIA_SITE" || sd_fail "Не удалось обновить vhost медиапортала."
         if [[ "$SECURITY" == reality ]]; then
             [[ -f "$SD_MASK_SITE" ]] && { SD_MASK_BACKUP=$(mktemp); cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP"; }
             gen_mask_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" 1 \
-                > "$SD_MASK_SITE" || die "Не удалось обновить REALITY fallback."
+                > "$SD_MASK_SITE" || sd_fail "Не удалось обновить REALITY fallback."
         fi
-        if ! nginx -t >/dev/null 2>&1; then
-            [[ -n "$SD_MEDIA_BACKUP" ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE"
-            [[ -n "$SD_MASK_BACKUP" ]] && cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE"
-            die "nginx -t провалился после смены домена — vhost'ы восстановлены."
-        fi
-        systemctl reload nginx >/dev/null 2>&1 || die "Не удалось перезагрузить nginx после смены домена."
     fi
 
-    settings_set domain "$domain"; settings_set xray_tls_domain "$domain"
+    # Domain settings must be visible to sync_all_services(); they are restored
+    # on any subsequent failure.
+    settings_set domain "$domain" || sd_fail "Не удалось сохранить домен."
+    settings_set xray_tls_domain "$domain" || sd_fail "Не удалось сохранить TLS-домен."
     printf '%s\n' "$domain" > "$ROOT_DIR/server-address"
-    install -m 644 -o root -g xray "${LE_LIVE:-/etc/letsencrypt/live}/$domain/fullchain.pem" "$ROOT_DIR/tls/fullchain.pem"
-    install -m 640 -o root -g xray "${LE_LIVE:-/etc/letsencrypt/live}/$domain/privkey.pem" "$ROOT_DIR/tls/privkey.pem"
     xray_access_setup
-    # Regenerate Xray config from users/settings: MEDIA_ENABLED is restored,
-    # so the TCP+TLS fallback is preserved. Validate before any restart.
-    sync_all_services || die "Не удалось пересобрать конфигурации после смены домена."
+    nginx -t >/dev/null 2>&1 || sd_fail "nginx -t провалился после смены домена."
+    sync_all_services || sd_fail "Не удалось пересобрать конфигурации после смены домена."
     if have_cmd xray && [[ -f "$CONFIG_FILE" ]]; then
-        xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || die "xray run -test провалился после смены домена."
+        xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || sd_fail "xray run -test провалился после смены домена."
+    fi
+    # Final reload happens AFTER the new certificate is installed in ROOT_DIR/tls.
+    if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
+        systemctl reload nginx >/dev/null 2>&1 || sd_fail "Не удалось перезагрузить nginx после смены домена."
+        systemctl is-active --quiet nginx || sd_fail "nginx не активен после смены домена."
     fi
     restart_xray; restart_hy2; refresh_subs; printf 'Домен обновлён: %s\n' "$domain" ;;
   subscription)

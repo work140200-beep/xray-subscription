@@ -109,6 +109,12 @@ main_menu() {
         mm_add subscription   'управление подписками'
         mm_add setsubdomain   'настроить/сменить домен подписок'
 
+        mm_section 'HOME MEDIA PORTAL'
+        mm_add mediaportalstatus    'состояние медиапортала'
+        mm_add mediaportalenable    'включить медиапортал'
+        mm_add mediaportaldisable   'отключить медиапортал'
+        mm_add mediaportalreinstall 'переустановить медиапортал'
+
         mm_section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
         mm_add xray-check     'служба, порты, ключи, ссылки'
         mm_add hy2restart     'пересобрать конфиг и перезапустить Hysteria2'
@@ -332,6 +338,9 @@ XRAY_CORE_VERSION="1.0.0"
 : "${PY_BIN:=python3}"
 : "${USERS_FILE:=$XRAY_ETC/users.json}"
 : "${CONFIG_FILE:=$XRAY_ETC/config.json}"
+: "${MEDIA_PORTAL_DIR:=/var/www/xray-media-portal}"
+: "${MEDIA_HTTP_PORT:=8080}"
+: "${MASK_LOCAL_PORT:=8444}"
 
 BANNED_DOMAINS="github.com www.github.com google.com www.google.com cloudflare.com microsoft.com apple.com amazon.com news.ycombinator.com"
 
@@ -401,7 +410,9 @@ valid_server_domain() {
 port_defaults() {
     local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
     DEF_TCP_PORT=443; DEF_XHTTP_PORT=8443; DEF_HY2_PORT=443
-    if [[ "$sx" == 1 && "$st" == 0 ]]; then DEF_XHTTP_PORT=443; fi
+    # With the media portal enabled, public 443 belongs to Nginx in XHTTP-only
+    # setups, so XHTTP keeps its non-conflicting default port.
+    if [[ "$sx" == 1 && "$st" == 0 && "${MEDIA_ENABLED:-0}" != 1 ]]; then DEF_XHTTP_PORT=443; fi
     return 0
 }
 
@@ -509,7 +520,8 @@ gen_xray_config() {
 def tc: (if $security == "tls" then {
     certificates: [{certificateFile: $cert, keyFile: $key}],
     serverName: $domain,
-    alpn: ["h2", "http/1.1"],
+    # Xray requires ALPN http/1.1 when TCP+TLS fallbacks are present.
+    alpn: (if $media == 1 then ["http/1.1"] else ["h2", "http/1.1"] end),
     rejectUnknownSni: true,
     useSystemCA: false
   } else null end);
@@ -547,7 +559,8 @@ def stream($net; $flow):
   inbounds: (
     (if $st == 1 then [{
       tag: "vless-tcp", listen: "0.0.0.0", port: $tp, protocol: "vless",
-      settings: {clients: clients_for("xtls-rprx-vision"), decryption: "none"},
+      settings: ({clients: clients_for("xtls-rprx-vision"), decryption: "none"}
+        + (if $media == 1 and $security == "tls" then {fallbacks: [{dest: $mhttp}]} else {} end)),
       streamSettings: stream("tcp"; "vision"),
       sniffing: {enabled: true, destOverride: ["http", "tls"]}
     }] else [] end)
@@ -575,6 +588,7 @@ JQEOF
         --arg cert "${CERT_FILE:-}" --arg key "${KEY_FILE:-}" \
         --arg priv "${REALITY_PRIVATE:-}" --argjson sids "${SHORT_IDS_JSON:-[]}" \
         --arg path "${MASK_PATH:-/}" --argjson mport "${MASK_LOCAL_PORT:-8444}" \
+        --argjson media "${MEDIA_ENABLED:-0}" --argjson mhttp "${MEDIA_HTTP_PORT:-8080}" \
         "$filter" > "$tmp" 2>"$tmp.err"; then
         cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
     fi
@@ -1201,6 +1215,514 @@ ensure_subs_profile_header() {
     return 0
 }
 
+# ── Home Media Portal static files ──────────────────────────────────────────
+write_media_portal_files() {
+    local dir="${1:-${MEDIA_PORTAL_DIR:-/var/www/xray-media-portal}}"
+    mkdir -p "$dir/assets" || return 1
+    cat > "$dir/index.html" <<'PORTAL_INDEX_HTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Home Media Center</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">HM</span><span>Home Media<br><small>Center</small></span></div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="home"><span>▦</span> Home</button>
+      <button class="nav-item" data-view="movies"><span>▣</span> Movies</button>
+      <button class="nav-item" data-view="series"><span>▤</span> Series</button>
+      <button class="nav-item" data-view="recent"><span>◷</span> Recently Added</button>
+      <button class="nav-item" data-view="continue"><span>▶</span> Continue Watching</button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="nav-item" id="profileBtn"><span class="avatar">U</span> Profile</button>
+      <div class="disk"><span>Local library</span><div class="bar"><i></i></div><small>68 GB of 120 GB</small></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="menu-toggle" id="menuToggle" aria-label="Menu">☰</button>
+      <div class="search"><span>⌕</span><input id="search" type="search" placeholder="Search movies, series..." autocomplete="off"></div>
+      <div class="top-actions">
+        <button class="icon-btn" title="Notifications">◌</button>
+        <button class="user-chip" id="userChip"><span class="avatar">U</span><span>Guest</span></button>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="tag">YOUR HOME THEATER</span>
+        <h1>Everything you love,<br>in one place.</h1>
+        <p>A private media library served right from your home server. No accounts, no tracking, no cloud.</p>
+        <div class="hero-actions">
+          <button class="btn primary" data-play="0">▶ Play featured</button>
+          <button class="btn ghost" data-view="movies">Browse library</button>
+        </div>
+      </div>
+      <div class="hero-art" aria-hidden="true"><div class="orb"></div><div class="ring"></div></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head"><h2 data-title>Recently Added</h2><button class="link" data-view="recent">See all →</button></div>
+      <div class="grid" id="grid"></div>
+    </section>
+
+    <section class="section" id="continueSection">
+      <div class="section-head"><h2>Continue Watching</h2><button class="link" data-view="continue">See all →</button></div>
+      <div class="grid compact" id="continueGrid"></div>
+    </section>
+
+    <footer class="footer">Home Media Center · demo interface · served locally</footer>
+  </main>
+</div>
+
+<div class="modal" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+  <div class="auth-card">
+    <div class="auth-brand"><span class="brand-mark">HM</span><h2 id="loginTitle">Welcome back</h2><p>Sign in to your media library</p></div>
+    <form id="loginForm" novalidate>
+      <label>Username<input id="username" name="username" type="text" autocomplete="off" placeholder="guest" required></label>
+      <label>Password<input id="password" name="password" type="password" autocomplete="off" placeholder="••••••••" required></label>
+      <div class="auth-row"><label class="check"><input id="remember" type="checkbox"> Remember me</label><a href="#" id="forgot">Forgot password?</a></div>
+      <button class="btn primary wide" type="submit">Sign In</button>
+    </form>
+    <p class="demo-note">Demo only — credentials are never sent or stored.</p>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
+PORTAL_INDEX_HTML
+    cat > "$dir/styles.css" <<'PORTAL_STYLES_CSS'
+:root{
+  --bg:#0b0e14;--panel:#121722;--panel2:#171e2b;--line:#252e3e;
+  --text:#e9eef7;--muted:#93a0b5;--accent:#7c5cff;--accent2:#22d3a6;
+  --radius:14px;--shadow:0 12px 30px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button,input{font:inherit}
+button{cursor:pointer;color:inherit}
+.shell{display:flex;min-height:100vh}
+.sidebar{width:232px;flex:0 0 232px;background:linear-gradient(180deg,#101520,#0d1119);border-right:1px solid var(--line);padding:22px 16px;display:flex;flex-direction:column;gap:26px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:12px;font-weight:700;letter-spacing:.3px}
+.brand small{color:var(--muted);font-weight:500;font-size:12px}
+.brand-mark{display:grid;place-items:center;width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--accent),#4f7cff);font-size:13px;font-weight:800}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav-item{display:flex;align-items:center;gap:12px;width:100%;padding:11px 12px;border:0;border-radius:10px;background:transparent;color:var(--muted);text-align:left;transition:.18s}
+.nav-item span{width:20px;text-align:center;font-size:17px}
+.nav-item:hover,.nav-item.active{background:var(--panel2);color:var(--text)}
+.nav-item.active{box-shadow:inset 3px 0 0 var(--accent)}
+.sidebar-foot{margin-top:auto;display:flex;flex-direction:column;gap:18px}
+.avatar{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:#2a3350;color:#cfd8ff;font-size:12px;font-weight:700;flex:0 0 auto}
+.disk{font-size:12px;color:var(--muted)}
+.disk .bar{height:5px;border-radius:4px;background:#222b3c;margin:8px 0 4px;overflow:hidden}
+.disk .bar i{display:block;width:57%;height:100%;background:linear-gradient(90deg,var(--accent2),var(--accent))}
+.main{flex:1;min-width:0;padding:0 34px 40px;max-width:1500px;margin:0 auto;width:100%}
+.topbar{display:flex;align-items:center;gap:16px;height:74px;position:sticky;top:0;background:rgba(11,14,20,.88);backdrop-filter:blur(10px);z-index:5;border-bottom:1px solid rgba(37,46,62,.6)}
+.menu-toggle{display:none;background:none;border:0;font-size:22px}
+.search{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;flex:1;max-width:420px;color:var(--muted)}
+.search input{border:0;outline:0;background:transparent;color:var(--text);width:100%}
+.top-actions{display:flex;align-items:center;gap:10px;margin-left:auto}
+.icon-btn,.user-chip{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;display:flex;align-items:center;gap:9px}
+.user-chip:hover,.icon-btn:hover{border-color:var(--accent)}
+.hero{display:grid;grid-template-columns:1.2fr .8fr;align-items:center;gap:20px;padding:38px 0 28px}
+.tag{display:inline-block;font-size:11px;letter-spacing:2px;color:var(--accent2);font-weight:700}
+.hero h1{font-size:clamp(30px,4vw,54px);line-height:1.08;margin:12px 0;letter-spacing:-1.5px}
+.hero p{color:var(--muted);max-width:520px;margin:0 0 22px}
+.hero-actions{display:flex;gap:10px;flex-wrap:wrap}
+.btn{border:0;border-radius:10px;padding:11px 18px;font-weight:650;transition:.18s}
+.btn.primary{background:linear-gradient(135deg,var(--accent),#5a7cff);color:#fff}
+.btn.primary:hover{filter:brightness(1.12);transform:translateY(-1px)}
+.btn.ghost{background:var(--panel2);border:1px solid var(--line)}
+.btn.wide{width:100%}
+.hero-art{height:230px;position:relative;display:grid;place-items:center}
+.orb{width:170px;height:170px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#8f77ff,#3a2a86 60%,#171234);box-shadow:0 0 80px rgba(124,92,255,.35)}
+.ring{position:absolute;width:230px;height:230px;border:1px solid rgba(124,92,255,.35);border-radius:50%;transform:rotate(-18deg) scaleY(.55)}
+.section{margin-top:18px}
+.section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.section-head h2{margin:0;font-size:20px}
+.link{background:none;border:0;color:var(--muted);font-size:13px}
+.link:hover{color:var(--text)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(186px,1fr));gap:16px}
+.grid.compact{grid-template-columns:repeat(auto-fill,minmax(250px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;transition:.2s;text-align:left;padding:0}
+.card:hover{transform:translateY(-3px);border-color:#3b4866;box-shadow:var(--shadow)}
+.poster{aspect-ratio:2/3;display:grid;place-items:center;position:relative;color:#fff;font-weight:800;letter-spacing:1px;text-align:center;padding:14px}
+.poster img{width:100%;height:100%;object-fit:cover;display:block}
+.poster .play{position:absolute;inset:0;display:grid;place-items:center;background:rgba(6,8,12,.45);opacity:0;transition:.2s;font-size:30px}
+.card:hover .play{opacity:1}
+.card-body{padding:12px 13px 14px}
+.card-body strong{display:block;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-body small{color:var(--muted);font-size:12px}
+.progress{height:4px;border-radius:3px;background:#263047;margin-top:9px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--accent2)}
+.row{display:flex;gap:12px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.row .poster{width:74px;height:74px;flex:0 0 74px;aspect-ratio:auto;border-radius:8px;margin:8px}
+.row .meta{padding:8px 8px 8px 0;flex:1;min-width:0}
+.footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.modal{position:fixed;inset:0;display:none;place-items:center;background:rgba(4,6,10,.78);backdrop-filter:blur(6px);z-index:20;padding:18px}
+.modal.open{display:grid}
+.auth-card{width:min(400px,100%);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:var(--shadow)}
+.auth-brand{text-align:center;margin-bottom:22px}
+.auth-brand .brand-mark{margin:0 auto 12px;width:46px;height:46px}
+.auth-brand h2{margin:0 0 4px}
+.auth-brand p{margin:0;color:var(--muted);font-size:13px}
+.auth-card label{display:block;font-size:12px;color:var(--muted);margin-bottom:14px}
+.auth-card input[type=text],.auth-card input[type=password]{display:block;width:100%;margin-top:6px;padding:11px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--text);outline:0}
+.auth-card input:focus{border-color:var(--accent)}
+.auth-row{display:flex;justify-content:space-between;align-items:center;font-size:12px;margin:-2px 0 20px}
+.auth-row a{color:var(--accent);text-decoration:none}
+.check{display:flex;align-items:center;gap:7px;cursor:pointer}
+.demo-note{text-align:center;color:var(--muted);font-size:11px;margin:16px 0 0}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1b2434;border:1px solid #33415e;border-radius:10px;padding:11px 16px;z-index:30;box-shadow:var(--shadow)}
+@media(max-width:820px){
+  .sidebar{position:fixed;left:-260px;transition:.2s;z-index:10;box-shadow:var(--shadow)}
+  .sidebar.open{left:0}
+  .menu-toggle{display:block}
+  .main{padding:0 18px 30px}
+  .hero{grid-template-columns:1fr}
+  .hero-art{display:none}
+}
+PORTAL_STYLES_CSS
+    cat > "$dir/app.js" <<'PORTAL_APP_JS'
+/* Home Media Center — demo interface. No network, no storage, no tracking. */
+(function () {
+  'use strict';
+  var items = [
+    { title: 'Neon Harbor', kind: 'Movie', year: '2026', poster: 'assets/poster-neon.svg', progress: 0, tag: 'Recently Added' },
+    { title: 'Quiet Mountains', kind: 'Movie', year: '2025', poster: 'assets/poster-mountain.svg', progress: 0, tag: 'Recently Added' },
+    { title: 'Orbit Nine', kind: 'Series', year: '2026', poster: 'assets/poster-orbit.svg', progress: 64, tag: 'Series' },
+    { title: 'The Last Signal', kind: 'Movie', year: '2024', poster: 'assets/poster-signal.svg', progress: 31, tag: 'Movies' },
+    { title: 'Greenhouse', kind: 'Series', year: '2025', poster: 'assets/poster-green.svg', progress: 0, tag: 'Series' },
+    { title: 'Midnight Drive', kind: 'Movie', year: '2025', poster: 'assets/poster-drive.svg', progress: 78, tag: 'Movies' }
+  ];
+  var grid = document.getElementById('grid');
+  var continueGrid = document.getElementById('continueGrid');
+  var title = document.querySelector('[data-title]');
+  var modal = document.getElementById('loginModal');
+  var search = document.getElementById('search');
+  var view = 'home';
+
+  function card(item, compact) {
+    var el = document.createElement(compact ? 'div' : 'button');
+    el.className = compact ? 'row' : 'card';
+    el.type = compact ? undefined : 'button';
+    el.innerHTML = compact
+      ? '<span class="poster" style="background:' + itemColor(item) + '"><img src="' + item.poster + '" alt=""></span>' +
+        '<span class="meta"><strong>' + item.title + '</strong><br><small>' + item.kind + ' · ' + item.year + '</small>' +
+        '<span class="progress"><i style="width:' + item.progress + '%"></i></span></span>'
+      : '<span class="poster" style="background:' + itemColor(item) + '"><img src="' + item.poster + '" alt="">' +
+        '<span class="play">▶</span></span><span class="card-body"><strong>' + item.title + '</strong>' +
+        '<small>' + item.kind + ' · ' + item.year + '</small></span>';
+    el.addEventListener('click', function () { toast('Demo only: “' + item.title + '” is a placeholder.'); });
+    return el;
+  }
+  function itemColor(item) {
+    var colors = { 'Neon Harbor': '#2a1d5c', 'Quiet Mountains': '#173b46', 'Orbit Nine': '#3b1d54',
+      'The Last Signal': '#4a2230', 'Greenhouse': '#1b442f', 'Midnight Drive': '#262a55' };
+    return colors[item.title] || '#252e42';
+  }
+  function render() {
+    var q = (search.value || '').toLowerCase();
+    var list = items.filter(function (x) {
+      var match = !q || x.title.toLowerCase().indexOf(q) >= 0;
+      if (view === 'movies') return match && x.kind === 'Movie';
+      if (view === 'series') return match && x.kind === 'Series';
+      if (view === 'recent') return match && x.tag === 'Recently Added';
+      if (view === 'continue') return match && x.progress > 0;
+      return match;
+    });
+    title.textContent = view === 'home' ? 'Recently Added' :
+      ({ movies: 'Movies', series: 'Series', recent: 'Recently Added', continue: 'Continue Watching' }[view] || 'Library');
+    grid.innerHTML = '';
+    list.forEach(function (x) { grid.appendChild(card(x, false)); });
+    if (!list.length) grid.innerHTML = '<p class="muted">Nothing here in this demo library.</p>';
+    var ongoing = items.filter(function (x) { return x.progress > 0; });
+    continueGrid.innerHTML = '';
+    ongoing.forEach(function (x) { continueGrid.appendChild(card(x, true)); });
+  }
+  function toast(message) {
+    var old = document.querySelector('.toast');
+    if (old) old.remove();
+    var t = document.createElement('div');
+    t.className = 'toast';
+    t.textContent = message;
+    document.body.appendChild(t);
+    window.setTimeout(function () { t.remove(); }, 2800);
+  }
+  function openModal() { modal.classList.add('open'); }
+  function closeModal() { modal.classList.remove('open'); }
+
+  document.querySelectorAll('[data-view]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      view = b.getAttribute('data-view');
+      document.querySelectorAll('.nav-item').forEach(function (n) { n.classList.remove('active'); });
+      var nav = document.querySelector('.nav-item[data-view="' + view + '"]');
+      if (nav) nav.classList.add('active');
+      document.querySelector('.sidebar').classList.remove('open');
+      render();
+    });
+  });
+  document.querySelectorAll('[data-play]').forEach(function (b) {
+    b.addEventListener('click', function () { toast('Demo only: playback is not connected.'); });
+  });
+  document.getElementById('menuToggle').addEventListener('click', function () {
+    document.querySelector('.sidebar').classList.toggle('open');
+  });
+  ['profileBtn', 'userChip'].forEach(function (id) {
+    document.getElementById(id).addEventListener('click', openModal);
+  });
+  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
+  document.getElementById('forgot').addEventListener('click', function (e) {
+    e.preventDefault();
+    toast('Demo only: no password recovery is implemented.');
+  });
+  document.getElementById('loginForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var user = document.getElementById('username').value;
+    closeModal();
+    document.querySelector('.user-chip span:last-child').textContent = user || 'Guest';
+    toast('Demo sign-in only. Nothing was sent or saved.');
+  });
+  search.addEventListener('input', render);
+  render();
+})();
+PORTAL_APP_JS
+    cat > "$dir/assets/poster-neon.svg" <<'PORTAL_ASSETS_POSTER_NEON_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6d4bff"/><stop offset="1" stop-color="#0d1030"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">NEON HARBOR</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2026 · MOVIE</text>
+</svg>
+PORTAL_ASSETS_POSTER_NEON_SVG
+    cat > "$dir/assets/poster-mountain.svg" <<'PORTAL_ASSETS_POSTER_MOUNTAIN_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f8f8a"/><stop offset="1" stop-color="#0b2229"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">QUIET MOUNTAINS</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2025 · MOVIE</text>
+</svg>
+PORTAL_ASSETS_POSTER_MOUNTAIN_SVG
+    cat > "$dir/assets/poster-orbit.svg" <<'PORTAL_ASSETS_POSTER_ORBIT_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a04bd6"/><stop offset="1" stop-color="#1c0e35"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">ORBIT NINE</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2026 · SERIES</text>
+</svg>
+PORTAL_ASSETS_POSTER_ORBIT_SVG
+    cat > "$dir/assets/poster-signal.svg" <<'PORTAL_ASSETS_POSTER_SIGNAL_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c05668"/><stop offset="1" stop-color="#2a1018"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">LAST SIGNAL</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2024 · MOVIE</text>
+</svg>
+PORTAL_ASSETS_POSTER_SIGNAL_SVG
+    cat > "$dir/assets/poster-green.svg" <<'PORTAL_ASSETS_POSTER_GREEN_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3f9b62"/><stop offset="1" stop-color="#0c2619"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">GREENHOUSE</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2025 · SERIES</text>
+</svg>
+PORTAL_ASSETS_POSTER_GREEN_SVG
+    cat > "$dir/assets/poster-drive.svg" <<'PORTAL_ASSETS_POSTER_DRIVE_SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 450" width="300" height="450">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4160c8"/><stop offset="1" stop-color="#0c1330"/></linearGradient></defs>
+  <rect width="300" height="450" fill="url(#g)"/>
+  <circle cx="230" cy="90" r="120" fill="#fff" opacity="0.07"/>
+  <path d="M0 320 L90 230 L150 300 L220 200 L300 290 L300 450 L0 450 Z" fill="#000" opacity="0.22"/>
+  <text x="24" y="380" font-family="sans-serif" font-size="24" font-weight="700" fill="#fff">MIDNIGHT DRIVE</text>
+  <text x="24" y="408" font-family="sans-serif" font-size="13" fill="#fff" opacity="0.75">2025 · MOVIE</text>
+</svg>
+PORTAL_ASSETS_POSTER_DRIVE_SVG
+    chmod -R a+rX "$dir" 2>/dev/null || true
+    return 0
+}
+
+# ── Home Media Portal: Nginx vhosts and safe management ──────────────────────
+# Local fallback listener (plain HTTP) and optional public HTTPS listener.
+# Public 443 is added only when no VLESS TCP inbound owns it.
+gen_media_vhost() {
+    local domain="$1" cert="$2" key="$3" public="${4:-0}"
+    cat <<NGINX_EOF
+server {
+    listen 127.0.0.1:${MEDIA_HTTP_PORT};
+    server_name _;
+    root ${MEDIA_PORTAL_DIR};
+    location / { try_files \$uri \$uri/ /index.html; }
+}
+NGINX_EOF
+    if [[ "$public" == 1 ]]; then
+        cat <<NGINX_EOF
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name ${domain};
+    root ${MEDIA_PORTAL_DIR};
+    ssl_certificate ${cert};
+    ssl_certificate_key ${key};
+    location / { try_files \$uri \$uri/ /index.html; }
+}
+NGINX_EOF
+    fi
+}
+
+# REALITY target on 127.0.0.1:8444 — serves the portal instead of the old "ok".
+gen_mask_vhost() {
+    local domain="$1" cert="$2" key="$3" media="${4:-0}"
+    cat <<NGINX_EOF
+server {
+    listen 127.0.0.1:${MASK_LOCAL_PORT} ssl;
+    server_name ${domain};
+    root ${MEDIA_PORTAL_DIR};
+    ssl_certificate ${cert};
+    ssl_certificate_key ${key};
+    location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; default_type text/plain; }
+NGINX_EOF
+    if [[ "$media" == 1 ]]; then
+        printf '    location / { try_files $uri $uri/ /index.html; }\n'
+    else
+        printf '    location / { return 200 "ok\\n"; }\n'
+    fi
+    printf '}\n'
+}
+
+media_portal_enabled() {
+    local value
+    if declare -F settings_get >/dev/null 2>&1; then
+        value=$(settings_get media_portal 2>/dev/null || echo 0)
+    else
+        value=0
+    fi
+    [[ "$value" == 1 ]] && printf '1\n' || printf '0\n'
+}
+
+mediaportal_status() {
+    local enabled dir="${MEDIA_PORTAL_DIR}" link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal"
+    enabled=$(media_portal_enabled)
+    printf 'mediaportal=%s\n' "$([[ "$enabled" == 1 ]] && echo enabled || echo disabled)"
+    printf 'dir=%s index=%s\n' "$dir" "$([[ -f "$dir/index.html" ]] && echo present || echo missing)"
+    printf 'vhost_link=%s\n' "$([[ -L "$link" ]] && echo present || echo missing)"
+    printf 'local_http_port=%s\n' "$MEDIA_HTTP_PORT"
+}
+
+# Patch only the VLESS TCP+TLS inbound: add/remove fallbacks. Routing rules,
+# cascade outbounds, users and certificates are never touched.
+media_patch_xray_config() {
+    local enable="$1" f="${CONFIG_FILE:-$XRAY_ETC/config.json}" filter tmp
+    [[ -f "$f" ]] || { core_err "Нет конфигурации Xray."; return 1; }
+    filter=$(cat <<'JQEOF'
+def patch_inbound:
+  if .protocol == "vless" and .streamSettings.network == "tcp" and .streamSettings.security == "tls" then
+    if $enable == 1 then
+      .settings.fallbacks = [{dest: $port}]
+      | .streamSettings.tlsSettings.alpn = ["http/1.1"]
+    else
+      del(.settings.fallbacks)
+      | .streamSettings.tlsSettings.alpn = ["h2", "http/1.1"]
+    end
+  else . end;
+.inbounds |= map(patch_inbound)
+JQEOF
+)
+    tmp=$(mktemp) || return 1
+    if ! "$JQ_BIN" --argjson enable "$enable" --argjson port "$MEDIA_HTTP_PORT" \
+        "$filter" "$f" > "$tmp" 2>"$tmp.err"; then
+        cat "$tmp.err" >&2; rm -f "$tmp" "$tmp.err"; return 1
+    fi
+    rm -f "$tmp.err"
+    "$JQ_BIN" empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    if ! "$JQ_BIN" -e '
+      ([.inbounds[]? | select(.protocol == "vless" and .streamSettings.network == "tcp" and .streamSettings.security == "tls" and (.settings.fallbacks | length) > 0)] | length)
+      == (if $enable == 1 then
+            ([.inbounds[]? | select(.protocol == "vless" and .streamSettings.network == "tcp" and .streamSettings.security == "tls")] | length)
+          else 0 end)
+    ' --argjson enable "$enable" "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"; core_err "Проверка TLS fallback не прошла — конфигурация не заменена."; return 1
+    fi
+    chmod 640 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+mediaportal_apply() {
+    local enable="$1" domain cert key mode public site link backup ok=0
+    mode="${ACME_MODE:-own-nginx}"
+    if [[ "$mode" == "existing-webroot" ]]; then
+        core_err "Внешний веб-сервер не управляется проектом — медиапортал не включается автоматически."
+        return 1
+    fi
+    domain="${DOMAIN:-$(settings_get domain 2>/dev/null || true)}"
+    cert="${CERT_FILE:-/usr/local/etc/xray/tls/fullchain.pem}"
+    key="${KEY_FILE:-/usr/local/etc/xray/tls/privkey.pem}"
+    site="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
+    link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal"
+
+    if [[ "$enable" == 1 ]]; then
+        # Public 443 is free only when there is no VLESS TCP inbound on 443.
+        public=0
+        if [[ "${SEL_TCP:-0}" != 1 ]]; then public=1; fi
+        write_media_portal_files "$MEDIA_PORTAL_DIR" || return 1
+        [[ -f "$site" ]] && { backup=$(mktemp); cp -a "$site" "$backup" || return 1; }
+        gen_media_vhost "$domain" "$cert" "$key" "$public" > "$site" || return 1
+        ln -sfn "$site" "$link" || return 1
+        if [[ "${SECURITY:-tls}" == reality ]]; then
+            gen_mask_vhost "$domain" "$cert" "$key" 1 > "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask" || return 1
+        fi
+        settings_set media_portal 1 2>/dev/null || true
+    else
+        [[ -L "$link" ]] && rm -f "$link"
+        [[ -f "$site" ]] && rm -f "$site"
+        [[ -d "$MEDIA_PORTAL_DIR" ]] && rm -rf "$MEDIA_PORTAL_DIR"
+        if [[ "${SECURITY:-tls}" == reality ]]; then
+            gen_mask_vhost "$domain" "$cert" "$key" 0 > "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask" || return 1
+        fi
+        settings_set media_portal 0 2>/dev/null || true
+    fi
+
+    if have nginx; then
+        nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после изменения медиапортала."; return 1; }
+        systemctl reload nginx >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$CONFIG_FILE" ]]; then
+        media_patch_xray_config "$enable" || return 1
+        if have xray; then
+            xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
+                core_err "xray run -test провалился после изменения TLS fallback."; return 1; }
+        fi
+    fi
+    printf 'mediaportal applied: %s\n' "$([[ "$enable" == 1 ]] && echo enabled || echo disabled)"
+    return 0
+}
+
+mediaportal_enable() { mediaportal_apply 1; }
+mediaportal_disable() {
+    [[ "$(media_portal_enabled)" == 1 || -L "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal" ]] || {
+        printf 'mediaportal already disabled\n'; return 0; }
+    mediaportal_apply 0
+}
+mediaportal_reinstall() { mediaportal_enable; }
+
 # ── Let's Encrypt rules ──────────────────────────────────────────────────────
 # Prints an ACME HTTP-01 webroot command. Real email mandatory; no unsafe flag.
 certbot_certonly_cmd() {
@@ -1400,8 +1922,10 @@ subs_domain_served_by_existing_webserver() {
 # role, so a clean install cannot create duplicate default servers. HTTP-01
 # keeps working; callers must run `nginx -t` before reload/restart.
 gen_acme_vhost() {
-    local domain="$1" webroot="$2" subs="${3:-}"
+    local domain="$1" webroot="$2" subs="${3:-}" media="${4:-0}"
+    local root_action='return 404;'
     [[ -n "$domain" && -n "$webroot" ]] || { core_err "Не заданы домен или webroot для ACME vhost."; return 1; }
+    [[ "$media" == 1 ]] && root_action='return 301 https://$host$request_uri;'
     cat <<NGINX_EOF
 server {
     listen 80;
@@ -1409,7 +1933,7 @@ server {
     server_name $domain ${subs:-$domain};
     root $webroot;
     location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; default_type text/plain; }
-    location / { return 404; }
+    location / { $root_action }
 }
 NGINX_EOF
 }
@@ -1426,7 +1950,7 @@ refresh_acme_vhost() {
     # do not fail the certificate flow. A real install always has the directory.
     [[ -d "$(dirname "$site")" ]] || { printf 'nginx sites-available отсутствует — vhost не меняем.\n'; return 0; }
     local tmp; tmp=$(mktemp) || return 1
-    gen_acme_vhost "$domain" "$webroot" "$subs" > "$tmp" || { rm -f "$tmp"; return 1; }
+    gen_acme_vhost "$domain" "$webroot" "$subs" "${MEDIA_ENABLED:-0}" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
     # Only our own symlink is (re)created; foreign sites are untouched.
     ln -sfn "$site" "$link" || return 1
@@ -1822,7 +2346,7 @@ available_menu_items() {
     if [[ "$st" == 1 || "$sx" == 1 ]]; then
         printf '%s\n' setcascade unsetcascade cascadestatus cascadeenable cascadedisable cascadechange cascadeverify routingmode disable_routing
     fi
-    printf '%s\n' renewgeo subscription setsubdomain xray-check fixcert xray-menu
+    printf '%s\n' renewgeo subscription setsubdomain xray-check fixcert mediaportal xray-menu
     if [[ "$sec" == "reality" && ( "$st" == 1 || "$sx" == 1 ) ]]; then
         printf '%s\n' setmask
     fi
@@ -2032,8 +2556,9 @@ installer_owned_commands() {
 # paths are listed; nothing else in the filesystem is ever removed.
 backup_manifest() {
     printf '%s\t%s\n' "$XRAY_ETC" xray "$HY2_ETC" hysteria "$SUBS_WEBROOT" subs-webroot
+    printf '%s\t%s\n' "$MEDIA_PORTAL_DIR" media-portal
     local v u c
-    for v in xray-acme xray-subscriptions xray-mask; do
+    for v in xray-acme xray-subscriptions xray-mask xray-media-portal; do
         printf '%s\t%s\n' "$NGINX_SITES_AVAILABLE/$v" "vhost-$v"
         printf '%s\t%s\n' "$NGINX_SITES_ENABLED/$v" "vhostlink-$v"
     done
@@ -2508,6 +3033,13 @@ read -rp "Введите комбинацию (например 1,3 или 4): "
 parse_transport_selection "$SELECTION" || die "${CORE_ERR:-Некорректный выбор транспорта.}"
 note "Выбрано: $SEL_DESC"
 
+note ""
+read -rp "Enable Home Media Portal? [Y/n]: " media_ans
+MEDIA_ENABLED=0
+[[ -z "$media_ans" || "$media_ans" == "y" || "$media_ans" == "Y" ]] && MEDIA_ENABLED=1
+export MEDIA_ENABLED
+note "Home Media Portal: $([[ "$MEDIA_ENABLED" == 1 ]] && printf 'enabled' || printf 'disabled')"
+
 SECURITY="tls"
 if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
     note ""
@@ -2554,6 +3086,23 @@ compute_port_plan "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2" "$TCP_PORT" "$XHTTP_PORT" "
     || die "${CORE_ERR:-Ошибка в портах.}"
 TCP_PORT="$PLAN_TCP_PORT"; XHTTP_PORT="$PLAN_XHTTP_PORT"; HY2_PORT="$PLAN_HY2_PORT"
 
+# The portal owns public HTTPS 443 in XHTTP-only setups. Never change the
+# operator's port silently: warn and offer the standard 8443 instead.
+if [[ "$MEDIA_ENABLED" == 1 && "$SEL_XHTTP" == 1 && "$SEL_TCP" == 0 && "$XHTTP_PORT" == 443 ]]; then
+    note ""
+    note "ВНИМАНИЕ: порт 443 нужен Home Media Portal (публичный HTTPS)."
+    note "Текущий XHTTP-порт 443 конфликтует с сайтом."
+    read -rp "Использовать для XHTTP порт 8443? [Y/n]: " fix_ans
+    if [[ "$fix_ans" == n || "$fix_ans" == N ]]; then
+        die "Конфликт портов: XHTTP=443 и Home Media Portal. Укажите другой TCP-порт XHTTP."
+    fi
+    XHTTP_PORT=8443
+    compute_port_plan "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2" "$TCP_PORT" "$XHTTP_PORT" "$HY2_PORT" \
+        || die "${CORE_ERR:-Ошибка в портах.}"
+    TCP_PORT="$PLAN_TCP_PORT"; XHTTP_PORT="$PLAN_XHTTP_PORT"; HY2_PORT="$PLAN_HY2_PORT"
+    note "XHTTP-порт изменён на $XHTTP_PORT. Ссылки VLESS будут сгенерированы с этим портом."
+fi
+
 # =============================================================================
 # ШАГ 3. Проверка домена и DNS (до изменений)
 # =============================================================================
@@ -2591,6 +3140,13 @@ if port_in_use tcp 80; then
 else
     ACME_MODE="own-nginx"
     note "Порт 80 свободен — для ACME будет использован локальный nginx."
+fi
+if [[ "$MEDIA_ENABLED" == 1 && "$ACME_MODE" == "existing-webroot" ]]; then
+    note ""
+    note "Home Media Portal не может безопасно изменить чужой веб-сервер в режиме existing-webroot."
+    note "Медиапортал пропущен; чужие конфигурации не трогаются."
+    MEDIA_ENABLED=0
+    export MEDIA_ENABLED
 fi
 
 # =============================================================================
@@ -2740,7 +3296,7 @@ fi
 mkdir -p "$SUBS_WEBROOT"
 if [[ "$ACME_MODE" == "own-nginx" ]]; then
     mkdir -p "$ACME_WEBROOT"
-    gen_acme_vhost "$DOMAIN" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$DOMAIN}" \
+    gen_acme_vhost "$DOMAIN" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$DOMAIN}" "${MEDIA_ENABLED:-0}" \
         > /etc/nginx/sites-available/xray-acme \
         || die "${CORE_ERR:-Не удалось сформировать ACME vhost.}"
     ln -sfn /etc/nginx/sites-available/xray-acme /etc/nginx/sites-enabled/xray-acme
@@ -2887,22 +3443,35 @@ settings_set hy2_cert "$TLS_DIR/fullchain.pem"
 settings_set hy2_key "$TLS_DIR/privkey.pem"
 settings_set xray_version "$XRAY_VERSION"
 settings_set hy2_version "$HY2_VERSION"
+settings_set media_portal "${MEDIA_ENABLED:-0}"
 printf '%s\n' "$DOMAIN" > "$ROOT_DIR/server-address"
+
+# Home Media Portal: static site served by the already installed Nginx.
+if [[ "$MEDIA_ENABLED" == 1 ]]; then
+    write_media_portal_files "$MEDIA_PORTAL_DIR" \
+        || die "Не удалось записать статические файлы медиапортала."
+    MEDIA_PUBLIC_HTTPS=0
+    [[ "$SEL_TCP" != 1 ]] && MEDIA_PUBLIC_HTTPS=1
+    gen_media_vhost "$DOMAIN" "$CERT_FILE" "$KEY_FILE" "$MEDIA_PUBLIC_HTTPS" \
+        > /etc/nginx/sites-available/xray-media-portal \
+        || die "Не удалось сформировать vhost медиапортала."
+    ln -sfn /etc/nginx/sites-available/xray-media-portal /etc/nginx/sites-enabled/xray-media-portal
+    settings_set media_portal 1
+    nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация nginx после медиапортала."
+    systemctl reload nginx >/dev/null 2>&1 || true
+    # Site availability check: plain local fallback listener must answer.
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 10 "http://127.0.0.1:${MEDIA_HTTP_PORT}/" 2>/dev/null \
+            | grep -q 'Home Media Center' \
+            || note "ВНИМАНИЕ: локальный HTTP-listener медиапортала не ответил сразу."
+    fi
+fi
 
 # Локальный fallback для REALITY: свой домен, свой сертификат, без внешних SNI.
 if [[ "$SECURITY" == "reality" ]]; then
-    cat > /etc/nginx/sites-available/xray-mask <<NGINX_MASK_EOF
-server {
-    listen 127.0.0.1:$MASK_LOCAL_PORT ssl;
-    server_name $DOMAIN;
-    root $ACME_WEBROOT;
-    ssl_certificate $CERT_FILE;
-    ssl_certificate_key $KEY_FILE;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    location ^~ /.well-known/acme-challenge/ { try_files \$uri =404; default_type text/plain; }
-    location / { return 200 "ok\n"; }
-}
-NGINX_MASK_EOF
+    gen_mask_vhost "$DOMAIN" "$CERT_FILE" "$KEY_FILE" "${MEDIA_ENABLED:-0}" \
+        > /etc/nginx/sites-available/xray-mask \
+        || die "Не удалось сформировать локальный fallback."
     ln -sfn /etc/nginx/sites-available/xray-mask /etc/nginx/sites-enabled/xray-mask
     nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация локального fallback."
     systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx || die "Не удалось перезагрузить nginx."
@@ -2960,6 +3529,21 @@ restart_xray() {
     rm -f /tmp/xray-check.$$.log
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl restart xray || die "Не удалось перезапустить xray."
+}
+
+media_restart_xray() {
+    local ans="${MEDIA_RESTART_ANS:-}"
+    [[ "$SEL_TCP" == 1 ]] || { printf 'restart_xray=not-needed\n'; return 0; }
+    if [[ -z "$ans" ]]; then
+        read -rp "Перезапустить Xray для применения TLS fallback? [y/N]: " ans || ans=""
+    fi
+    if [[ "$ans" != y && "$ans" != Y ]]; then
+        printf 'restart_xray=skipped (перезапустите вручную)\n'
+        return 0
+    fi
+    have_cmd systemctl || die "systemctl не найден."
+    systemctl restart xray || die "Не удалось перезапустить xray."
+    printf 'restart_xray=done\n'
 }
 
 restart_hy2() {
@@ -3270,6 +3854,35 @@ case "$cmd" in
         esac
     }
     subscription_dispatch "${1:-menu}" "${@:2}" ;;
+  mediaportal)
+    mp_cmd="${1:-status}"; [[ $# -gt 0 ]] && shift || true
+    case "$mp_cmd" in
+      status) mediaportal_status ;;
+      enable)
+        MEDIA_ENABLED=1; export MEDIA_ENABLED
+        mediaportal_enable || die "Не удалось включить медиапортал."
+        media_restart_xray ;;
+      disable)
+        mediaportal_disable || die "Не удалось отключить медиапортал."
+        media_restart_xray ;;
+      reinstall)
+        MEDIA_ENABLED=1; export MEDIA_ENABLED
+        mediaportal_reinstall || die "Не удалось переустановить медиапортал."
+        media_restart_xray ;;
+      *) printf 'Mediaportal: enable | disable | status | reinstall\n' ;;
+    esac ;;
+  mediaportalstatus) mediaportal_status ;;
+  mediaportalenable)
+    MEDIA_ENABLED=1; export MEDIA_ENABLED
+    mediaportal_enable || die "Не удалось включить медиапортал."
+    media_restart_xray ;;
+  mediaportaldisable)
+    mediaportal_disable || die "Не удалось отключить медиапортал."
+    media_restart_xray ;;
+  mediaportalreinstall)
+    MEDIA_ENABLED=1; export MEDIA_ENABLED
+    mediaportal_reinstall || die "Не удалось переустановить медиапортал."
+    media_restart_xray ;;
   setsubdomain)
     verify_acme_webroot_dir "$ACME_WEBROOT" || die "${CORE_ERR:-Каталог ACME webroot недоступен.}"
     domain="${1:-}"; [[ -n "$domain" ]] || { read -rp "Домен подписок: " domain; }
@@ -3473,7 +4086,7 @@ section() { printf '\n%s▌  %s%s\n' "${B}${YE}" "$1" "$R"; }
 item()    { printf '  %s%2s)%s  %s%-18s%s %s\n' "${B}${GR}" "$1" "$R" "${B}" "$2" "$R" "$3"; }
 
 banner() {
-    local art bl addr xstate hstate nstate
+    local art bl xstate hstate nstate
     rule
     if command -v figlet >/dev/null 2>&1; then
         art=$(figlet -w 76 "XRAY" 2>/dev/null)
@@ -3484,7 +4097,6 @@ banner() {
         printf '%s\n' "${B}${CY}   ██  XRAY / HYSTERIA2  —  ЦЕНТР УПРАВЛЕНИЯ  ██${R}"
     fi
     rule
-    addr=$(head -n1 /usr/local/etc/xray/server-address 2>/dev/null || printf '%s' "$DOMAIN")
     if systemctl is-active --quiet xray 2>/dev/null; then xstate="${GR}ON$R"; else xstate="${RE}OFF$R"; fi
     if systemctl is-active --quiet hysteria-server 2>/dev/null; then hstate="${GR}ON$R"; else hstate="${RE}OFF$R"; fi
     if systemctl is-active --quiet nginx 2>/dev/null; then nstate="${GR}ON$R"; else nstate="${D}OFF$R"; fi
@@ -3522,6 +4134,12 @@ while true; do
     section 'ПОДПИСКИ'
     add subscription    'управление подписками'
     add setsubdomain    'настроить/сменить домен подписок'
+
+    section 'HOME MEDIA PORTAL'
+    add mediaportalstatus 'состояние медиапортала'
+    add mediaportalenable 'включить медиапортал'
+    add mediaportaldisable 'отключить медиапортал'
+    add mediaportalreinstall 'переустановить медиапортал'
 
     section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
     add xray-check      'служба, порты, ключи, ссылки'

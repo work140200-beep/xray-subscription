@@ -2421,8 +2421,120 @@ EOF
     rm -rf "$d"
 }
 
+# ─────────────────── SLICE 49: Home Media Portal integration ────────────────
+slice_media_portal() {
+    hdr "SLICE 49 — Home Media Portal: files, Nginx, TLS fallback, management"
+    local d; d=$(tmp_dir)
+    local site="$d/site" cfg="$d/config.json" settings="$d/.settings"
+    mkdir -p "$site"
+    export MEDIA_PORTAL_DIR="$site" MEDIA_HTTP_PORT=8080
+
+    # 1. Static site generation: no runtime calls, no storage, no CDN.
+    write_media_portal_files "$site"
+    assert_true "media: index generated" "$([[ -f "$site/index.html" ]] && echo 0 || echo 1)"
+    assert_true "media: css generated" "$([[ -f "$site/styles.css" ]] && echo 0 || echo 1)"
+    assert_true "media: js generated" "$([[ -f "$site/app.js" ]] && echo 0 || echo 1)"
+    assert_eq "media: nine static files" "9" "$(find "$site" -type f | wc -l | tr -d ' ')"
+    assert_contains "media: product name" 'Home Media Center' "$(cat "$site/index.html")"
+    assert_contains "media: sign-in form" 'Sign In' "$(cat "$site/index.html")"
+    assert_contains "media: remember me" 'Remember me' "$(cat "$site/index.html")"
+    assert_contains "media: forgot password" 'Forgot password' "$(cat "$site/index.html")"
+    assert_contains "media: categories" 'Recently Added' "$(cat "$site/index.html")"
+    assert_contains "media: continue watching" 'Continue Watching' "$(cat "$site/index.html")"
+    assert_not_contains "media: no localStorage" 'localStorage' "$(cat "$site/app.js")"
+    assert_not_contains "media: no cookies" 'document.cookie' "$(cat "$site/app.js")"
+    assert_not_contains "media: no network fetch" 'fetch(' "$(cat "$site/app.js")"
+    assert_not_contains "media: no external CDN" 'cdn.' "$(cat "$site/index.html" "$site/styles.css" "$site/app.js")"
+
+    # 2. Nginx vhosts: local fallback listener, optional public HTTPS, ACME.
+    local vhost; vhost=$(gen_media_vhost vpn.example.com /etc/cert.pem /etc/key.pem 1)
+    assert_contains "media: local HTTP listener" "listen 127.0.0.1:${MEDIA_HTTP_PORT};" "$vhost"
+    assert_contains "media: public HTTPS listener" 'listen 443 ssl;' "$vhost"
+    assert_contains "media: site root" "$site" "$vhost"
+    vhost=$(gen_media_vhost vpn.example.com /etc/cert.pem /etc/key.pem 0)
+    assert_not_contains "media: no public HTTPS with TCP inbound" 'listen 443 ssl;' "$vhost"
+    local acme; acme=$(gen_acme_vhost vpn.example.com "$d/webroot" vpn.example.com 1)
+    assert_contains "media: ACME challenge preserved" '/.well-known/acme-challenge/' "$acme"
+    assert_contains "media: HTTP redirects to HTTPS" 'return 301 https://$host$request_uri;' "$acme"
+    acme=$(gen_acme_vhost vpn.example.com "$d/webroot" vpn.example.com 0)
+    assert_contains "media: no redirect without portal" 'return 404;' "$acme"
+    local mask; mask=$(gen_mask_vhost vpn.example.com /etc/cert.pem /etc/key.pem 1)
+    assert_contains "media: REALITY target stays local" "listen 127.0.0.1:${MASK_LOCAL_PORT} ssl;" "$mask"
+    assert_contains "media: REALITY serves portal" 'try_files $uri $uri/ /index.html;' "$mask"
+    assert_not_contains "media: REALITY no old ok page" 'return 200' "$mask"
+    mask=$(gen_mask_vhost vpn.example.com /etc/cert.pem /etc/key.pem 0)
+    assert_contains "media: old REALITY fallback restored" 'return 200' "$mask"
+
+    # 3. Xray fallback is emitted ONLY for TCP+TLS, never for XHTTP/REALITY/HY2.
+    printf '{"clients":[{"email":"main","uuid":"11111111-1111-4111-8111-111111111111","status":"active"}]}' > "$d/users.json"
+    printf 'domain: vpn.example.com\n' > "$settings"
+    export USERS_FILE="$d/users.json" SETTINGS_FILE="$settings" CONFIG_FILE="$cfg"
+    local combos='tcp|1|0|0 xhttp|0|1|0 hy2|0|0|1 tcp+xhttp|1|1|0 tcp+hy2|1|0|1 xhttp+hy2|0|1|1 all|1|1|1'
+    local item st sx sh result
+    for item in $combos; do
+        IFS='|' read -r label st sx sh <<< "$item"
+        MEDIA_ENABLED=1 SECURITY=tls PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 PLAN_HY2_PORT=443 \
+            DOMAIN=vpn.example.com CERT_FILE=/etc/cert.pem KEY_FILE=/etc/key.pem \
+            gen_xray_config "$st" "$sx" "$sh" || { bad "media: config $label" "gen failed"; continue; }
+        result=$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$cfg")
+        if [[ "$st" == 1 ]]; then
+            assert_eq "media: fallback present $label" "1" "$result"
+            assert_true "media: fallback dest $label" \
+                "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .settings.fallbacks[0].dest == 8080' "$cfg" >/dev/null 2>&1; echo $?)"
+            assert_true "media: alpn http/1.1 $label" \
+                "$(jq -e '.inbounds[] | select(.tag=="vless-tcp") | .streamSettings.tlsSettings.alpn == ["http/1.1"]' "$cfg" >/dev/null 2>&1; echo $?)"
+        else
+            assert_eq "media: no fallback $label" "0" "$result"
+        fi
+        assert_true "media: routing intact $label" \
+            "$(jq -e 'any(.routing.rules[]?; .comment == "default-rule")' "$cfg" >/dev/null 2>&1; echo $?)"
+    done
+    MEDIA_ENABLED=1 SECURITY=reality PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 \
+        DOMAIN=vpn.example.com REALITY_PRIVATE=priv SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]' \
+        gen_xray_config 1 0 0
+    assert_eq "media: no fallback for REALITY" "0" \
+        "$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$cfg")"
+    MEDIA_ENABLED=0 SECURITY=tls PLAN_TCP_PORT=443 DOMAIN=vpn.example.com \
+        CERT_FILE=/etc/cert.pem KEY_FILE=/etc/key.pem gen_xray_config 1 0 0
+    assert_eq "media: no fallback when disabled" "0" \
+        "$(jq -c '[.inbounds[]? | select(.settings.fallbacks != null)] | length' "$cfg")"
+
+    # 4. Port defaults: XHTTP-only keeps 8443 when the portal owns 443.
+    MEDIA_ENABLED=1 port_defaults 0 1 0; assert_eq "media: XHTTP default 8443" "8443" "$DEF_XHTTP_PORT"
+    MEDIA_ENABLED=0 port_defaults 0 1 0; assert_eq "media: XHTTP default 443 without portal" "443" "$DEF_XHTTP_PORT"
+
+    # 5. Manifest/rollback coverage.
+    local manifest; manifest=$(backup_manifest)
+    assert_contains "media: manifest site dir" "$site" "$manifest"
+    assert_contains "media: manifest vhost" 'xray-media-portal' "$manifest"
+
+    # 6. In-place patch preserves routing, outbounds, users; disable is idempotent.
+    MEDIA_ENABLED=1 SECURITY=tls PLAN_TCP_PORT=443 DOMAIN=vpn.example.com \
+        CERT_FILE=/etc/cert.pem KEY_FILE=/etc/key.pem gen_xray_config 1 0 0
+    local before; before=$(jq -S -c '{routing,outbounds,inbounds:[.inbounds[]|{tag,port,protocol,settings:{clients:.settings.clients,decryption:.settings.decryption}}]}' "$cfg")
+    MEDIA_HTTP_PORT=8080 media_patch_xray_config 1
+    assert_eq "media: patch keeps routing/outbounds/users" "$before" \
+        "$(jq -S -c '{routing,outbounds,inbounds:[.inbounds[]|{tag,port,protocol,settings:{clients:.settings.clients,decryption:.settings.decryption}}]}' "$cfg")"
+    MEDIA_HTTP_PORT=8080 media_patch_xray_config 0
+    local snap; snap=$(cat "$cfg")
+    MEDIA_HTTP_PORT=8080 media_patch_xray_config 0
+    assert_eq "media: second disable is idempotent" "$snap" "$(cat "$cfg")"
+    printf '{ broken' > "$cfg"
+    assert_false "media: broken config refuses patch" "$(media_patch_xray_config 1 >/dev/null 2>&1; echo $?)"
+    assert_contains "media: broken config preserved" '{ broken' "$(cat "$cfg")"
+
+    # 7. Management commands must never touch VPN services.
+    local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
+    assert_contains "media: xrayctl status command" 'mediaportalstatus' "$inst"
+    assert_contains "media: xrayctl enable command" 'mediaportalenable' "$inst"
+    assert_contains "media: xrayctl disable command" 'mediaportaldisable' "$inst"
+    assert_contains "media: xrayctl reinstall command" 'mediaportalreinstall' "$inst"
+    assert_not_contains "media: disable never stops xray" 'systemctl stop xray' "$inst"
+    assert_not_contains "media: disable never stops hysteria" 'systemctl stop hysteria-server' "$inst"
+    rm -rf "$d"
+}
 case "$SLICE" in
-    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade ;;
+    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal ;;
     selection) slice_selection ;;
     users)    slice_users ;;
     config)   slice_config ;;
@@ -2471,6 +2583,7 @@ case "$SLICE" in
     v2subsolve) slice_v2_subs_url_resolve ;;
     v8menu)   slice_v8_main_menu ;;
     v8hy2)    slice_v8_hy2_cascade ;;
+    media)    slice_media_portal ;;
     *) echo "unknown slice: $SLICE" >&2; exit 2 ;;
 esac
 

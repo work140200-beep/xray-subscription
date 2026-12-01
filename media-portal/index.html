@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Home Media Center</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">HM</span><span>Home Media<br><small>Center</small></span></div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="home"><span>▦</span> Home</button>
+      <button class="nav-item" data-view="movies"><span>▣</span> Movies</button>
+      <button class="nav-item" data-view="series"><span>▤</span> Series</button>
+      <button class="nav-item" data-view="recent"><span>◷</span> Recently Added</button>
+      <button class="nav-item" data-view="continue"><span>▶</span> Continue Watching</button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="nav-item" id="profileBtn"><span class="avatar">U</span> Profile</button>
+      <div class="disk"><span>Local library</span><div class="bar"><i></i></div><small>68 GB of 120 GB</small></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="menu-toggle" id="menuToggle" aria-label="Menu">☰</button>
+      <div class="search"><span>⌕</span><input id="search" type="search" placeholder="Search movies, series..." autocomplete="off"></div>
+      <div class="top-actions">
+        <button class="icon-btn" title="Notifications">◌</button>
+        <button class="user-chip" id="userChip"><span class="avatar">U</span><span>Guest</span></button>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="tag">YOUR HOME THEATER</span>
+        <h1>Everything you love,<br>in one place.</h1>
+        <p>A private media library served right from your home server. No accounts, no tracking, no cloud.</p>
+        <div class="hero-actions">
+          <button class="btn primary" data-play="0">▶ Play featured</button>
+          <button class="btn ghost" data-view="movies">Browse library</button>
+        </div>
+      </div>
+      <div class="hero-art" aria-hidden="true"><div class="orb"></div><div class="ring"></div></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head"><h2 data-title>Recently Added</h2><button class="link" data-view="recent">See all →</button></div>
+      <div class="grid" id="grid"></div>
+    </section>
+
+    <section class="section" id="continueSection">
+      <div class="section-head"><h2>Continue Watching</h2><button class="link" data-view="continue">See all →</button></div>
+      <div class="grid compact" id="continueGrid"></div>
+    </section>
+
+    <footer class="footer">Home Media Center · demo interface · served locally</footer>
+  </main>
+</div>
+
+<div class="modal" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+  <div class="auth-card">
+    <div class="auth-brand"><span class="brand-mark">HM</span><h2 id="loginTitle">Welcome back</h2><p>Sign in to your media library</p></div>
+    <form id="loginForm" novalidate>
+      <label>Username<input id="username" name="username" type="text" autocomplete="off" placeholder="guest" required></label>
+      <label>Password<input id="password" name="password" type="password" autocomplete="off" placeholder="••••••••" required></label>
+      <div class="auth-row"><label class="check"><input id="remember" type="checkbox"> Remember me</label><a href="#" id="forgot">Forgot password?</a></div>
+      <button class="btn primary wide" type="submit">Sign In</button>
+    </form>
+    <p class="demo-note">Demo only — credentials are never sent or stored.</p>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

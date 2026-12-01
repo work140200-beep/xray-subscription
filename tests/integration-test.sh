@@ -805,6 +805,78 @@ assert_eq "sub: foreign vhost untouched" "$foreign_hash" "$(sha256sum "$FOREIGN_
 out2=$(NGINX_SUBS_SITE="$MANAGED_VHOST" run_ctl subscription list 2>&1)
 assert_eq "sub: header insertion idempotent" "1" "$(grep -c 'Profile-Title' "$MANAGED_VHOST")"
 
+# ── Home Media Portal xrayctl commands (safe, idempotent) ───────────────────
+printf '\n=== xrayctl mediaportal ===\n'
+MEDIA_DIR="$SCRATCH/media-site"
+MEDIA_AVAIL="$SCRATCH/nginx/media-available"
+MEDIA_ENABLED_LINKS="$SCRATCH/nginx/media-enabled"
+mkdir -p "$MEDIA_DIR" "$MEDIA_AVAIL" "$MEDIA_ENABLED_LINKS"
+cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: 1
+sel_xhttp: 0
+sel_hy2: 0
+security: tls
+domain: vpn.example.com
+email: admin@example.com
+tcp_port: 443
+xhttp_port: 8443
+hy2_port: 443
+acme_mode: own-nginx
+acme_webroot: $WEB
+cert_file: $ETC/tls/fullchain.pem
+key_file: $ETC/tls/privkey.pem
+media_portal: 0
+EOF
+MEDIA_ENABLED=1 PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 PLAN_HY2_PORT=443 \
+  DOMAIN=vpn.example.com SECURITY=tls CERT_FILE="$ETC/tls/fullchain.pem" KEY_FILE="$ETC/tls/privkey.pem" \
+  bash -c "source '$ETC/lib.sh'; gen_xray_config 1 0 0" >/dev/null 2>&1 || true
+
+STUB_M="$SCRATCH/media-stub"; SYSLOG="$SCRATCH/media-syscall.log"
+mkdir -p "$STUB_M"; : > "$SYSLOG"
+cat > "$STUB_M/systemctl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SYSLOG"
+exit 0
+EOF
+chmod +x "$STUB_M/systemctl"
+run_ctl_media() {
+  PATH="$STUB_M:$STUB_PATH:$PATH" TMPDIR="$SCRATCH" \
+  MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
+  NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
+  MEDIA_RESTART_ANS=n bash "$BIN/xrayctl" "$@" 2>&1
+}
+
+out=$(run_ctl_media mediaportal status)
+assert_contains "media ctl: status works" 'mediaportal=' "$out"
+out=$(run_ctl_media mediaportal enable)
+assert_contains "media ctl: enable works" 'mediaportal applied: enabled' "$out"
+assert_true "media ctl: site files written" "$([[ -f "$MEDIA_DIR/index.html" ]] && echo 0 || echo 1)"
+assert_true "media ctl: vhost written" "$([[ -f "$MEDIA_AVAIL/xray-media-portal" ]] && echo 0 || echo 1)"
+assert_contains "media ctl: fallback in config" '"fallbacks"' "$(cat "$CONFIG_FILE")"
+assert_contains "media ctl: no xray stop on enable" '' "$(grep -E 'stop (xray|hysteria-server)' "$SYSLOG" 2>/dev/null || true)"
+out=$(run_ctl_media mediaportal enable)
+assert_contains "media ctl: enable idempotent" 'mediaportal applied: enabled' "$out"
+out=$(run_ctl_media mediaportal disable)
+assert_contains "media ctl: disable works" 'mediaportal applied: disabled' "$out"
+snap=$(cat "$CONFIG_FILE")
+assert_false "media ctl: fallback removed on disable" \
+  "$(grep -q 'fallbacks' "$CONFIG_FILE" && echo 0 || echo 1)"
+out=$(run_ctl_media mediaportal disable)
+assert_contains "media ctl: disable idempotent" 'already disabled' "$out"
+assert_eq "media ctl: config stable after second disable" "$snap" "$(cat "$CONFIG_FILE")"
+assert_contains "media ctl: no vpn service stopped" '' "$(grep -E 'stop (xray|hysteria-server)' "$SYSLOG" 2>/dev/null || true)"
+out=$(run_ctl_media mediaportal reinstall)
+assert_contains "media ctl: reinstall works" 'mediaportal applied: enabled' "$out"
+assert_true "media ctl: reinstall restored site" "$([[ -f "$MEDIA_DIR/index.html" ]] && echo 0 || echo 1)"
+
+# All seven transport combinations: status must never crash or start a wizard.
+for combo in '1|0|0' '0|1|0' '0|0|1' '1|1|0' '1|0|1' '0|1|1' '1|1|1'; do
+  IFS='|' read -r cst csx csh <<< "$combo"
+  sed -i "s/^sel_tcp: .*/sel_tcp: $cst/; s/^sel_xhttp: .*/sel_xhttp: $csx/; s/^sel_hy2: .*/sel_hy2: $csh/" "$SETTINGS_FILE"
+  out=$(run_ctl_media mediaportal status)
+  assert_contains "media ctl: status combo $combo" 'mediaportal=' "$out"
+  assert_not_contains "media ctl: no wizard combo $combo" 'Выбор транспортов' "$out"
+done
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

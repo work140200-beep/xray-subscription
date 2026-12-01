@@ -86,17 +86,19 @@ while true; do
     add subscription    'управление подписками'
     add setsubdomain    'настроить/сменить домен подписок'
 
-    section 'HOME MEDIA PORTAL'
-    add mediaportalstatus 'состояние медиапортала'
-    add mediaportalenable 'включить медиапортал'
-    add mediaportaldisable 'отключить медиапортал'
-    add mediaportalreinstall 'переустановить медиапортал'
-
     section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
     add xray-check      'служба, порты, ключи, ссылки'
     add hy2restart      'пересобрать конфиг и перезапустить Hysteria2'
     add setdomain       'сменить домен и сертификат'
     add fixcert         'перевыпустить сертификат'
+
+    # New functionality is added AFTER all legacy sections; legacy item numbers
+    # and ordering are never changed.
+    section 'HOME MEDIA PORTAL'
+    add mediaportalstatus 'состояние медиапортала'
+    add mediaportalenable 'включить медиапортал'
+    add mediaportaldisable 'отключить медиапортал'
+    add mediaportalreinstall 'переустановить медиапортал'
 
     printf '\n'
     printf '%s' "${B}${CY}  Ваш выбор [0 — выход]: ${R}"

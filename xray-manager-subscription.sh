@@ -3753,85 +3753,117 @@ case "$cmd" in
     valid_server_domain "$domain" || die "${CORE_ERR:-Некорректный домен.}"
     svr_ip=$(expected_server_ip)
     check_a_records "$domain" "$(dns_a "$domain")" "$svr_ip" || die "A-записи нового домена не указывают на сервер."
+
+    # ---- Transaction snapshot. Everything below is reversible. --------------
+    # Nothing is created when it did not exist before the operation.
+    SD_MEDIA_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
+    SD_MASK_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask"
+    SD_MEDIA_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal"
+    SD_MASK_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-mask"
+    SD_ACME_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
+    SD_ACME_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
+    SD_HAVE_MEDIA=0; SD_HAVE_MASK=0; SD_HAVE_ACME=0; SD_HAVE_CONFIG=0
+    SD_HAVE_MEDIA_LINK=0; SD_HAVE_MASK_LINK=0; SD_HAVE_ACME_LINK=0
+    SD_MEDIA_TARGET=""; SD_MASK_TARGET=""; SD_ACME_TARGET=""
+    SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""; SD_ACME_BACKUP=""
+    SD_CONFIG_BACKUP=""; SD_ADDRESS_BACKUP=""
+    SD_HAVE_CERT=0; SD_HAVE_KEY=0; SD_HAVE_SETTINGS=0
+    SD_CERT_BACKUP=""; SD_KEY_BACKUP=""; SD_SETTINGS_BACKUP=""
+
+    if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp) || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
+    if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp) || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
+    if [[ -f "$SD_ACME_SITE" ]]; then SD_HAVE_ACME=1; SD_ACME_BACKUP=$(mktemp) || die "Не удалось создать бэкап ACME vhost."; cp -a "$SD_ACME_SITE" "$SD_ACME_BACKUP" || die "Не удалось сохранить ACME vhost."; fi
+    [[ -L "$SD_MEDIA_LINK" ]] && { SD_HAVE_MEDIA_LINK=1; SD_MEDIA_TARGET=$(readlink "$SD_MEDIA_LINK"); }
+    [[ -L "$SD_MASK_LINK" ]] && { SD_HAVE_MASK_LINK=1; SD_MASK_TARGET=$(readlink "$SD_MASK_LINK"); }
+    [[ -L "$SD_ACME_LINK" ]] && { SD_HAVE_ACME_LINK=1; SD_ACME_TARGET=$(readlink "$SD_ACME_LINK"); }
+    if [[ -f "$CONFIG_FILE" ]]; then SD_HAVE_CONFIG=1; SD_CONFIG_BACKUP=$(mktemp) || die "Не удалось создать бэкап конфигурации Xray."; cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || die "Не удалось сохранить конфигурацию Xray."; fi
+    if [[ -f "$ROOT_DIR/tls/fullchain.pem" ]]; then SD_HAVE_CERT=1; SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."; cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."; fi
+    if [[ -f "$ROOT_DIR/tls/privkey.pem" ]]; then SD_HAVE_KEY=1; SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."; cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."; fi
+    if [[ -f "$SETTINGS_FILE" ]]; then SD_HAVE_SETTINGS=1; SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."; cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."; fi
+    if [[ -f "$ROOT_DIR/server-address" ]]; then SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
+
+    sd_link() { # path target — create symlink, tolerate an existing one
+        ln -sfn "$2" "$1" 2>/dev/null || true
+    }
+    sd_restore() {
+        local had_cert="$SD_HAVE_CERT" had_key="$SD_HAVE_KEY"
+        [[ "$had_cert" == 1 ]] && cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null || true
+        [[ "$had_key" == 1 ]] && cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" 2>/dev/null || true
+        [[ "$SD_HAVE_MEDIA" == 1 ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" 2>/dev/null || true
+        [[ "$SD_HAVE_MASK" == 1 ]] && cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE" 2>/dev/null || true
+        [[ "$SD_HAVE_ACME" == 1 ]] && cp -a "$SD_ACME_BACKUP" "$SD_ACME_SITE" 2>/dev/null || true
+        [[ "$SD_HAVE_CONFIG" == 1 ]] && cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" 2>/dev/null || true
+        [[ "$SD_HAVE_SETTINGS" == 1 ]] && cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" 2>/dev/null || true
+        if [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]]; then cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || true; fi
+        # Files that did not exist must NOT be recreated by the rollback.
+        [[ "$SD_HAVE_MEDIA" == 1 ]] || rm -f "$SD_MEDIA_SITE"
+        [[ "$SD_HAVE_MASK" == 1 ]] || rm -f "$SD_MASK_SITE"
+        [[ "$SD_HAVE_ACME" == 1 ]] || rm -f "$SD_ACME_SITE"
+        [[ "$SD_HAVE_CONFIG" == 1 ]] || rm -f "$CONFIG_FILE"
+        [[ "$SD_HAVE_CERT" == 1 ]] || rm -f "$ROOT_DIR/tls/fullchain.pem"
+        [[ "$SD_HAVE_KEY" == 1 ]] || rm -f "$ROOT_DIR/tls/privkey.pem"
+        [[ "$SD_HAVE_MEDIA_LINK" == 1 ]] && sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_TARGET" || rm -f "$SD_MEDIA_LINK"
+        [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_TARGET" || rm -f "$SD_MASK_LINK"
+        [[ "$SD_HAVE_ACME_LINK" == 1 ]] && sd_link "$SD_ACME_LINK" "$SD_ACME_TARGET" || rm -f "$SD_ACME_LINK"
+    }
+    sd_fail() { local msg="$1"; sd_restore; die "$msg"; }
+
     # P1-3: ACME vhost must accept HTTP-01 for the NEW domain BEFORE certbot.
     # MEDIA_ENABLED is restored by load_settings_from_file, so the HTTP ->
     # HTTPS redirect and the ACME challenge survive a domain change.
     if [[ "$ACME_MODE" == "existing-webroot" ]]; then
-        verify_existing_webroot "$ACME_WEBROOT" "$domain" || die "HTTP-01 недоступен для $domain в существующем webroot."
+        verify_existing_webroot "$ACME_WEBROOT" "$domain" || sd_fail "HTTP-01 недоступен для $domain в существующем webroot."
     else
         refresh_acme_vhost "$domain" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$domain}" "$ACME_MODE" \
-            || die "Не удалось обновить ACME vhost для $domain."
+            || sd_fail "Не удалось обновить ACME vhost для $domain."
     fi
-    certbot_certonly_run "$domain" "$(settings_get email)" "$ACME_WEBROOT" >/dev/null 2>&1 || die "Не удалось перевыпустить сертификат."
 
-    # Snapshot everything touched below. Any error before the final restart
-    # restores certificate, key, vhosts, settings and Xray config.
-    SD_MEDIA_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
-    SD_MASK_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask"
-    SD_CERT_BACKUP=""; SD_KEY_BACKUP=""; SD_SETTINGS_BACKUP=""; SD_ADDRESS_BACKUP=""
-    SD_CONFIG_BACKUP=""; SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""
-    SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."
-    SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."
-    cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."
-    cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."
-    SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."
-    cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."
-    SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."
-    cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" 2>/dev/null || true
-    SD_CONFIG_BACKUP=$(mktemp) || die "Не удалось создать бэкап конфигурации Xray."
-    [[ -f "$CONFIG_FILE" ]] && cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || true
+    # 1. New certificate. Failures here restore the ACME vhost/symlink too.
+    certbot_certonly_run "$domain" "$(settings_get email)" "$ACME_WEBROOT" >/dev/null 2>&1 \
+        || sd_fail "Не удалось перевыпустить сертификат."
 
-    sd_restore() {
-        [[ -n "$SD_CERT_BACKUP" && -f "$SD_CERT_BACKUP" ]] && cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" || true
-        [[ -n "$SD_KEY_BACKUP" && -f "$SD_KEY_BACKUP" ]] && cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" || true
-        [[ -n "$SD_SETTINGS_BACKUP" && -f "$SD_SETTINGS_BACKUP" ]] && cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" || true
-        [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]] && cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" || true
-        [[ -n "$SD_CONFIG_BACKUP" && -f "$SD_CONFIG_BACKUP" ]] && cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" || true
-        [[ -n "$SD_MEDIA_BACKUP" && -f "$SD_MEDIA_BACKUP" ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" || true
-        [[ -n "$SD_MASK_BACKUP" && -f "$SD_MASK_BACKUP" ]] && cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE" || true
-    }
-    sd_fail() { local msg="$1"; sd_restore; die "$msg"; }
-
-    # Prepare the new certificate/key in temp files, then install atomically.
+    # 2. Prepare new certificate/key in temp files, 3. install them atomically.
     SD_NEW_CERT=$(mktemp "$ROOT_DIR/tls/.fullchain.XXXXXX") || sd_fail "Не удалось подготовить сертификат."
     SD_NEW_KEY=$(mktemp "$ROOT_DIR/tls/.privkey.XXXXXX") || sd_fail "Не удалось подготовить ключ."
     cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/fullchain.pem" "$SD_NEW_CERT" || sd_fail "Новый сертификат не найден."
     cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/privkey.pem" "$SD_NEW_KEY" || sd_fail "Новый ключ не найден."
     chmod 644 "$SD_NEW_CERT"; chmod 640 "$SD_NEW_KEY"
     id xray >/dev/null 2>&1 && { chgrp xray "$SD_NEW_CERT" "$SD_NEW_KEY" 2>/dev/null || true; }
+    mkdir -p "$ROOT_DIR/tls"
     mv -f "$SD_NEW_CERT" "$ROOT_DIR/tls/fullchain.pem" || sd_fail "Не удалось установить новый сертификат."
     mv -f "$SD_NEW_KEY" "$ROOT_DIR/tls/privkey.pem" || sd_fail "Не удалось установить новый ключ."
 
-    # Now regenerate managed vhosts — they point at the freshly installed cert.
+    # 4. Regenerate managed vhosts — already with the freshly installed cert.
     if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
-        [[ -f "$SD_MEDIA_SITE" ]] && { SD_MEDIA_BACKUP=$(mktemp); cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP"; }
         SD_PUBLIC=0; [[ "$SEL_TCP" != 1 ]] && SD_PUBLIC=1
         gen_media_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" "$SD_PUBLIC" \
             > "$SD_MEDIA_SITE" || sd_fail "Не удалось обновить vhost медиапортала."
+        [[ "$SD_HAVE_MEDIA_LINK" == 1 ]] && sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_SITE"
         if [[ "$SECURITY" == reality ]]; then
-            [[ -f "$SD_MASK_SITE" ]] && { SD_MASK_BACKUP=$(mktemp); cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP"; }
             gen_mask_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" 1 \
                 > "$SD_MASK_SITE" || sd_fail "Не удалось обновить REALITY fallback."
+            [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_SITE"
         fi
     fi
 
-    # Domain settings must be visible to sync_all_services(); they are restored
-    # on any subsequent failure.
+    # 5. Domain settings are needed by sync_all_services(); restored on error.
     settings_set domain "$domain" || sd_fail "Не удалось сохранить домен."
     settings_set xray_tls_domain "$domain" || sd_fail "Не удалось сохранить TLS-домен."
     printf '%s\n' "$domain" > "$ROOT_DIR/server-address"
     xray_access_setup
+
+    # 6. nginx -t, 7. Xray config validation, 8. final Nginx reload AFTER certs.
     nginx -t >/dev/null 2>&1 || sd_fail "nginx -t провалился после смены домена."
     sync_all_services || sd_fail "Не удалось пересобрать конфигурации после смены домена."
     if have_cmd xray && [[ -f "$CONFIG_FILE" ]]; then
         xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || sd_fail "xray run -test провалился после смены домена."
     fi
-    # Final reload happens AFTER the new certificate is installed in ROOT_DIR/tls.
     if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
         systemctl reload nginx >/dev/null 2>&1 || sd_fail "Не удалось перезагрузить nginx после смены домена."
         systemctl is-active --quiet nginx || sd_fail "nginx не активен после смены домена."
     fi
     restart_xray; restart_hy2; refresh_subs; printf 'Домен обновлён: %s\n' "$domain" ;;
+
   subscription)
     # Keep the managed vhost's Hiddify profile title up to date; never touch
     # a web server that the project does not manage.
@@ -4272,17 +4304,19 @@ while true; do
     add subscription    'управление подписками'
     add setsubdomain    'настроить/сменить домен подписок'
 
-    section 'HOME MEDIA PORTAL'
-    add mediaportalstatus 'состояние медиапортала'
-    add mediaportalenable 'включить медиапортал'
-    add mediaportaldisable 'отключить медиапортал'
-    add mediaportalreinstall 'переустановить медиапортал'
-
     section 'ДИАГНОСТИКА И СЕРТИФИКАТЫ'
     add xray-check      'служба, порты, ключи, ссылки'
     add hy2restart      'пересобрать конфиг и перезапустить Hysteria2'
     add setdomain       'сменить домен и сертификат'
     add fixcert         'перевыпустить сертификат'
+
+    # New functionality is added AFTER all legacy sections; legacy item numbers
+    # and ordering are never changed.
+    section 'HOME MEDIA PORTAL'
+    add mediaportalstatus 'состояние медиапортала'
+    add mediaportalenable 'включить медиапортал'
+    add mediaportaldisable 'отключить медиапортал'
+    add mediaportalreinstall 'переустановить медиапортал'
 
     printf '\n'
     printf '%s' "${B}${CY}  Ваш выбор [0 — выход]: ${R}"

@@ -926,6 +926,7 @@ exit 0
 EOF2
 cat > "$SD_STUB/certbot" <<'EOF2'
 #!/bin/bash
+[ "${SD_CERTBOT_FAIL:-0}" = 1 ] && exit 1
 exit 0
 EOF2
 cat > "$SD_STUB/fake-python" <<'EOF2'
@@ -1006,6 +1007,68 @@ assert_contains "setdomain rollback: old vhost restored" 'vpn.example.com' "$(ca
 assert_contains "setdomain rollback: old domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
 assert_eq "setdomain: users unchanged" "$users_hash_sd" "$(sha256sum "$USERS_FILE" | cut -d' ' -f1)"
 assert_eq "setdomain: subscriptions unchanged" "$subs_hash_sd" "$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d' ' -f1)"
+
+# Rollback on Certbot failure — AFTER refresh_acme_vhost already ran.
+printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 1 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
+acme_before=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
+acme_link_before=$(readlink "$SD_ENABLED/xray-acme" 2>/dev/null || echo absent)
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+sd_certbot_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_certbot_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "setdomain certbot-fail: failure returned" "$sd_certbot_rc"
+assert_contains "setdomain certbot-fail: cert error explained" 'Не удалось перевыпустить сертификат' "$sd_certbot_out"
+assert_eq "setdomain certbot-fail: ACME vhost restored" "$acme_before" "$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)"
+assert_eq "setdomain certbot-fail: ACME symlink restored" "$acme_link_before" "$(readlink "$SD_ENABLED/xray-acme" 2>/dev/null || echo absent)"
+assert_contains "setdomain certbot-fail: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "setdomain certbot-fail: key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_contains "setdomain certbot-fail: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+assert_contains "setdomain certbot-fail: portal vhost old domain" 'vpn.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+
+# Rollback on the SECOND nginx -t: certificates were already installed.
+printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 1 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
+printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+acme_before2=$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)
+: > "$SD_LOG"; export SD_NGINX_FAIL=1
+sd_second_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_second_rc=$?
+unset SD_NGINX_FAIL
+assert_false "setdomain second-nginx-t: failure returned" "$sd_second_rc"
+assert_contains "setdomain second-nginx-t: nginx error explained" 'nginx -t провалился' "$sd_second_out"
+assert_contains "setdomain second-nginx-t: installed cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "setdomain second-nginx-t: installed key restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_eq "setdomain second-nginx-t: ACME vhost restored" "$acme_before2" "$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)"
+assert_contains "setdomain second-nginx-t: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+assert_contains "setdomain second-nginx-t: portal vhost old domain" 'vpn.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+
+# Hysteria2-only: Xray config must not be created by a failing setdomain.
+HY2_ONLY_CFG="$ETC/hy2-no-config.json"
+rm -f "$HY2_ONLY_CFG"
+printf 'sel_tcp: 0\nsel_xhttp: 0\nsel_hy2: 1\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 0\nxhttp_port: 8443\nhy2_port: 443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
+    "$SD_WEB" "$ETC" "$ETC" > "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"
+printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+: > "$SD_LOG"; export SD_NGINX_FAIL=1
+SD_CFG_SAVE="$CONFIG_FILE"; CONFIG_FILE="$HY2_ONLY_CFG"
+sd_hy2_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_hy2_rc=$?
+CONFIG_FILE="$SD_CFG_SAVE"
+unset SD_NGINX_FAIL
+assert_false "setdomain hy2-only: failure returned" "$sd_hy2_rc"
+assert_eq "setdomain hy2-only: no Xray config created" "no" "$([[ -f "$HY2_ONLY_CFG" ]] && echo yes || echo no)"
+assert_contains "setdomain hy2-only: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "setdomain hy2-only: domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

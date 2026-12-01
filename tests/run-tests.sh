@@ -406,6 +406,34 @@ slice_menu() {
     out=$(available_menu_items 0 0 1 "tls" 2>&1)
     assert_not_contains "hy2-only: no setcascade" "setcascade" "$out"
     assert_contains "hy2-only: has hy2restart" "hy2restart" "$out"
+
+    # P1 of review 3: legacy menu items keep their order/numbers and the new
+    # HOME MEDIA PORTAL block is appended AFTER every legacy section.
+    local menu="$ROOT/xray-menu-new.sh"
+    local menu_adds
+    menu_adds=$(awk '/^[[:space:]]*add /{print $2}' "$menu")
+    local legacy='startservices stopservices servicestatus mainuser newuser rmuser userlist sharelink setcascade unsetcascade setmask routingmode disable_routing renewgeo subscription setsubdomain xray-check hy2restart setdomain fixcert'
+    local idx prev=-1 item
+    for item in $legacy; do
+        idx=$(printf '%s\n' "$menu_adds" | grep -n "^${item}$" | head -1 | cut -d: -f1)
+        if [[ -z "$idx" ]]; then bad "legacy menu keeps $item" "missing"; continue; fi
+        if (( idx <= prev )); then bad "legacy menu order $item" "$idx <= $prev"; else ok "legacy menu order $item"; fi
+        prev=$idx
+    done
+    local first_media
+    first_media=$(printf '%s\n' "$menu_adds" | grep -n '^mediaportal' | head -1 | cut -d: -f1)
+    assert_contains "media portal block is appended last" "$(printf '%s\n' "$menu_adds" | tail -4 | grep -c '^mediaportal')" "4"
+    if [[ -n "$first_media" ]] && (( first_media > prev )); then
+        ok "media portal commands come after legacy items"
+    else
+        bad "media portal commands come after legacy items" "first=$first_media legacy_last=$prev"
+    fi
+    local inst_menu theme_menu src_menu
+    src_menu=$(cat "$menu")
+    inst_menu=$(awk '/^[[:space:]]*cat > "\$BIN_DIR\/xray-menu" <<.MENU_EOF.$/{f=1;next} f&&/^MENU_EOF$/{exit} f' "$ROOT/xray-manager-subscription.sh")
+    theme_menu=$(awk '/^cat > "\$TMP" <<.XRAY_MENU_EOF.$/{f=1;next} f&&/^XRAY_MENU_EOF$/{exit} f' "$ROOT/install-xray-menu-theme.sh")
+    assert_eq "installer embeds current menu" "$src_menu" "$inst_menu"
+    assert_eq "theme embeds current menu" "$src_menu" "$theme_menu"
 }
 
 # ─────────────────────────── SLICE 10: installer safety ─────────────────────

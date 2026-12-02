@@ -111,6 +111,14 @@ body=body.replace('SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="/var/www/xr
                   f'SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="{web}"')
 body=body.replace('/usr/local/bin/xrayctl', f'{bindir}/xrayctl')
 body=body.replace('/usr/local/etc/xray/lib.sh', f'{etc}/lib.sh')
+# Redirect env-defaults too: any path reached without an explicit NGINX_*
+# override must stay inside the scratch tree, never a real host nginx.
+body=body.replace('${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}',
+                  f'${{NGINX_SUBS_SITE:-{nginx}/xray-subscriptions}}')
+body=body.replace('${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}',
+                  f'${{NGINX_SITES_AVAILABLE:-{nginx}/available}}')
+body=body.replace('${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}',
+                  f'${{NGINX_SITES_ENABLED:-{nginx}/enabled}}')
 body=body.replace('/etc/nginx/sites-available/xray-subscriptions',
                   f'{nginx}/xray-subscriptions')
 body=body.replace('/usr/local/bin/hysteria', f'{bindir}/hysteria')
@@ -387,6 +395,11 @@ exit 0
 EOF
 chmod +x "$P02STUB"/*
 P02PATH=$(shell_path "$P02STUB")
+# Isolation: the vhost writes of setdomain/setsubdomain/fixcert must never
+# reach a real host nginx tree (a prior installation HAS /etc/nginx).
+P02_NA="$SCRATCH/p02-nginx/available"; P02_NE="$SCRATCH/p02-nginx/enabled"
+mkdir -p "$P02_NA" "$P02_NE"
+P02_ENV=(PATH="$P02PATH:$STUB_PATH:$PATH" NGINX_SITES_AVAILABLE="$P02_NA" NGINX_SITES_ENABLED="$P02_NE")
 printf '{}\n' > "$CONFIG_FILE"
 for mode in own-nginx existing-webroot; do
     printf '203.0.113.5\n' > "$ETC/server-address"
@@ -412,18 +425,18 @@ mask_local_port: 8444
 shortids: ["aaaaaaaaaaaaaaaa"]
 hy2_obfs: no
 EOF
-    out=$(printf 'new.example.com\n' | PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" setdomain 2>&1)
+    out=$(printf 'new.example.com\n' | env "${P02_ENV[@]}" bash "$BIN/xrayctl" setdomain 2>&1)
     assert_contains "setdomain uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
     : > "$SCRATCH/certbot.log"
-    out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" setsubdomain subs.example.com 2>&1)
+    out=$(env "${P02_ENV[@]}" bash "$BIN/xrayctl" setsubdomain subs.example.com 2>&1)
     assert_contains "setsubdomain uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
     : > "$SCRATCH/certbot.log"
-    out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" fixcert 2>&1)
+    out=$(env "${P02_ENV[@]}" bash "$BIN/xrayctl" fixcert 2>&1)
     assert_contains "fixcert uses stored webroot ($mode)" "-w $WEBROOT" "$(cat "$SCRATCH/certbot.log")"
 done
 : > "$SCRATCH/certbot.log"
 sed -i "s|^acme_webroot: .*|acme_webroot: $SCRATCH/does-not-exist|" "$SETTINGS_FILE"
-out=$(PATH="$P02PATH:$STUB_PATH:$PATH" bash "$BIN/xrayctl" fixcert 2>&1)
+out=$(env "${P02_ENV[@]}" bash "$BIN/xrayctl" fixcert 2>&1)
 assert_false "fixcert rejects missing webroot dir" "$?"
 assert_contains "missing webroot explained" "webroot" "$out"
 assert_eq "no certbot call with missing webroot" "0" "$(wc -l < "$SCRATCH/certbot.log" | tr -d ' ')"
@@ -1606,6 +1619,23 @@ esac
 assert_contains "L5: file content restored" 'MY-MEDIA-FILE' "$(cat "$SD_ENABLED/xray-media-portal")"
 assert_eq "L5: no temp artifacts after rollback" "0" "$(sd_ttmp_count)"
 rm -f "$SD_L5_PROBE"
+
+# ── Canary: on a host with a real prior installation, prove the suite never
+#    leaked into it. A scratch path must not be referenced anywhere sensitive,
+#    and real TLS cert files must still be valid certificates. ──────────────
+if [[ -d /etc/nginx || -d /usr/local/etc/xray ]]; then
+    leak=$(grep -rl "$SCRATCH" /etc/nginx /etc/letsencrypt /etc/sysctl.d \
+             /usr/local/etc/xray /usr/local/bin /var/www 2>/dev/null | head -3)
+    assert_eq "canary: no scratch references leaked to real host" "" "$leak"
+    if command -v openssl >/dev/null 2>&1; then
+        for pem in /usr/local/etc/xray/tls/fullchain.pem \
+                   /usr/local/etc/xray/tls-subs/fullchain.pem; do
+            [[ -f "$pem" ]] || continue
+            assert_true "canary: $pem is a valid certificate" \
+                "$(openssl x509 -noout -in "$pem" >/dev/null 2>&1; echo $?)"
+        done
+    fi
+fi
 
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

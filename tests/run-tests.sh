@@ -617,8 +617,8 @@ slice_renew() {
     hdr "SLICE 14 — deploy hook with certbot stubs"
     needs_core "slice14" || return 0
     local d; d=$(tmp_dir)
-    local stub="$d/stub" live="$d/live/vpn.example.com" dest="$d/dest"
-    mkdir -p "$stub" "$live" "$dest"
+    local stub="$d/stub" live="$d/live/vpn.example.com" dest="$d/dest" subsdest="$d/tls-subs"
+    mkdir -p "$stub" "$live" "$dest" "$subsdest"
     printf 'CERT\n' > "$live/fullchain.pem"; printf 'KEY\n' > "$live/privkey.pem"
     cat > "$stub/certbot" <<'EOF'
 #!/bin/bash
@@ -648,6 +648,7 @@ EOF
     local stub_path; stub_path=$(shell_path "$stub")
     if PATH="$stub_path:$PATH" \
           XRAY_SETTINGS="$d/.settings" XRAY_TLS_DIR="$dest" \
+          XRAY_SUBS_TLS_DIR="$subsdest" \
           HY2_CONFIG_FILE="$d/hy2.yaml" SUBS_DOMAIN_FILE="$d/subscription-domain" \
           XRAY_GROUP="$(id -gn 2>/dev/null || echo root)" \
           RENEWED_LINEAGE="$live" RENEWED_DOMAINS="vpn.example.com" \
@@ -660,6 +661,7 @@ EOF
     assert_contains "hook restarts hy2" "restart hysteria-server" "$(cat "$d/calls.log" 2>/dev/null)"
     assert_contains "hook chmod key 640" "chmod 640" "$(cat "$d/hook.sh")"
     assert_contains "hook dry-run documented" "renew --dry-run" "$(cat "$d/hook.sh")"
+    assert_eq "hook writes subs cert to XRAY_SUBS_TLS_DIR" "CERT" "$(cat "$subsdest/fullchain.pem" 2>/dev/null)"
     rm -rf "$d"
 }
 
@@ -2891,6 +2893,22 @@ case "$SLICE" in
 esac
 
 printf '\n========================================\n'
+# ── Canary: on a host with a real prior installation, prove the suite never
+#    leaked into it (real dirs exist and unit tests run against real defaults
+#    only by accident). ─────────────────────────────────────────────────────
+if [[ -d /usr/local/etc/xray || -d /etc/nginx ]]; then
+    leak=$(grep -rl 'xray-unit\.' /etc/nginx /etc/letsencrypt /etc/sysctl.d \
+             /usr/local/etc/xray /usr/local/bin /var/www 2>/dev/null | head -3)
+    assert_eq "canary: no unit-scratch references leaked to real host" "" "$leak"
+    if command -v openssl >/dev/null 2>&1; then
+        for pem in /usr/local/etc/xray/tls/fullchain.pem \
+                   /usr/local/etc/xray/tls-subs/fullchain.pem; do
+            [[ -f "$pem" ]] || continue
+            assert_true "canary: $pem is a valid certificate" \
+                "$(openssl x509 -noout -in "$pem" >/dev/null 2>&1; echo $?)"
+        done
+    fi
+fi
 printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED_NAMES" ]] && printf 'FAILED:%s\n' "$FAILED_NAMES"
 [[ "$FAIL" -eq 0 ]]

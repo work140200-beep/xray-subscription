@@ -4232,13 +4232,17 @@ case "$cmd" in
     [[ "$CM_VALUE" == "installer" || "$CM_VALUE" == "external" ]] \
         || die "Некорректный cert_manager: $CM_VALUE"
     PENDING_SUBS_FILE="$SUBS_DOMAIN_FILE.pending"
+    # Env-honoring path: identical to the historical default when the variable
+    # is unset (real installs), but isolatable in tests so a suite run can never
+    # touch a real host nginx tree by accident.
+    SUBS_SITE_FILE="${NGINX_SUBS_SITE:-/etc/nginx/sites-available/xray-subscriptions}"
     VHOST_CHANGED=0
     VHOST_BACKUP=""
     rollback_subs_setup() {
         rm -f "$PENDING_SUBS_FILE"
         if [[ "$VHOST_CHANGED" == 1 && -n "$VHOST_BACKUP" ]]; then
-            cp "$VHOST_BACKUP" /etc/nginx/sites-available/xray-subscriptions 2>/dev/null \
-                || rm -f /etc/nginx/sites-available/xray-subscriptions
+            cp "$VHOST_BACKUP" "$SUBS_SITE_FILE" 2>/dev/null \
+                || rm -f "$SUBS_SITE_FILE"
             rm -f "$VHOST_BACKUP"
         fi
     }
@@ -4286,12 +4290,12 @@ case "$cmd" in
             die "Не удалось выпустить сертификат для домена подписок."
         fi
         # Create/activate the HTTPS vhost BEFORE probing the endpoint.
-        if [[ -f /etc/nginx/sites-available/xray-subscriptions ]]; then
+        if [[ -f "$SUBS_SITE_FILE" ]]; then
             VHOST_BACKUP=$(mktemp) || { rollback_subs_setup; die "Не удалось создать резерв vhost."; }
-            cp /etc/nginx/sites-available/xray-subscriptions "$VHOST_BACKUP"
+            cp "$SUBS_SITE_FILE" "$VHOST_BACKUP"
         fi
         VHOST_CHANGED=1
-        cat > /etc/nginx/sites-available/xray-subscriptions <<NGINX_SUB_EOF
+        cat > "$SUBS_SITE_FILE" <<NGINX_SUB_EOF
  server {
      listen ${SUBS_PORT} ssl;
      server_name $domain;
@@ -4301,7 +4305,7 @@ case "$cmd" in
      location /sub/ { access_log off; rewrite ^/sub/(.*)\$ /\$1 break; try_files \$uri =404; default_type text/plain; add_header Cache-Control "no-store" always; add_header Profile-Title "xray-subscription" always; }
  }
 NGINX_SUB_EOF
-        ln -sfn /etc/nginx/sites-available/xray-subscriptions /etc/nginx/sites-enabled/xray-subscriptions
+        ln -sfn "$SUBS_SITE_FILE" "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-subscriptions"
         if ! nginx -t >/dev/null 2>&1; then
             rollback_subs_setup
             die "nginx -t завершился ошибкой — конфигурация откачена."

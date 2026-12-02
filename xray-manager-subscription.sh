@@ -657,7 +657,12 @@ xray_access_verify_commands() {
 
 # ── Client URI generation ────────────────────────────────────────────────────
 uri_encode() {
-    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${1:-}"
+    # MSYS2/Git-for-Windows would mangle a POSIX arg such as MASK_PATH=/a/b
+    # into a Windows path (A:\a\b) before the native python ever sees it.
+    # The exclusion is scoped to this one python call so Linux behaviour is
+    # unchanged and other calls that really pass Windows paths stay intact.
+    MSYS2_ARG_CONV_EXCL='*' \
+        "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${1:-}"
 }
 
 # build_vless_uri UUID EMAIL SECURITY(tls|reality) TYPE(tcp|xhttp) PORT
@@ -762,7 +767,10 @@ parse_cascade_link() {
 }
 
 uri_encode_decode() {
-    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "${1:-}"
+    # Same argument-conversion exclusion as uri_encode(): the value being
+    # unquoted may itself start with '/' on MSYS.
+    MSYS2_ARG_CONV_EXCL='*' \
+        "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "${1:-}"
 }
 
 # Applies the parsed cascade to CONFIG_FILE without wiping routing.rules.
@@ -1976,15 +1984,29 @@ NGINX_EOF
 
 # P1-3: update ONLY the installer's own ACME vhost for a new/changed domain,
 # verify nginx config before reload, and never remove/replace foreign sites.
+# OUTVAR (5th, optional): name of a variable that receives the reload status —
+#  1  = this call really reloaded/restarted the MANAGED nginx;
+#  0  = success but nothing was reloaded (nginx absent, no sites-available,
+#       or the reload was not applicable), so callers must NOT plan an nginx
+#       rollback based on this call. The exit status stays 0 in both cases so
+#       the certificate flow is not aborted for a missing vhost tree.
 refresh_acme_vhost() {
-    local domain="$1" webroot="$2" subs="${3:-}" mode="${4:-own-nginx}"
+    local domain="$1" webroot="$2" subs="${3:-}" mode="${4:-own-nginx}" outvar="${5:-}"
     [[ -n "$domain" && -n "$webroot" ]] || { core_err "Не заданы домен или webroot ACME."; return 1; }
-    have nginx || { printf 'nginx не установлен — vhost не меняем (режим %s).\n' "$mode"; return 0; }
+    have nginx || {
+        printf 'nginx не установлен — vhost не меняем (режим %s).\n' "$mode"
+        [[ -n "$outvar" ]] && printf -v "$outvar" '0'
+        return 0
+    }
     local site="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
     local link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
     # Isolated/stub environments have no nginx config tree: skip vhost write,
     # do not fail the certificate flow. A real install always has the directory.
-    [[ -d "$(dirname "$site")" ]] || { printf 'nginx sites-available отсутствует — vhost не меняем.\n'; return 0; }
+    [[ -d "$(dirname "$site")" ]] || {
+        printf 'nginx sites-available отсутствует — vhost не меняем.\n'
+        [[ -n "$outvar" ]] && printf -v "$outvar" '0'
+        return 0
+    }
     local tmp; tmp=$(mktemp) || return 1
     gen_acme_vhost "$domain" "$webroot" "$subs" "${MEDIA_ENABLED:-0}" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
@@ -1992,6 +2014,8 @@ refresh_acme_vhost() {
     ln -sfn "$site" "$link" || return 1
     nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после обновления ACME vhost."; return 1; }
     systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || return 1
+    # The reload/restart really completed: report it to the caller.
+    [[ -n "$outvar" ]] && printf -v "$outvar" '1'
     printf 'ACME vhost обновлён для %s (только наш сайт, чужие sites не тронуты).\n' "$domain"
     return 0
 }
@@ -3792,59 +3816,81 @@ case "$cmd" in
         ln -sfn "$2" "$1" 2>/dev/null || true
     }
     sd_restore() {
-        local had_cert="$SD_HAVE_CERT" had_key="$SD_HAVE_KEY"
+        local had_cert="$SD_HAVE_CERT" had_key="$SD_HAVE_KEY" rc=0
         # ---- 1. Filesystem state must be fully restored BEFORE any reload ----
-        [[ "$had_cert" == 1 ]] && cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null || true
-        [[ "$had_key" == 1 ]] && cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" 2>/dev/null || true
-        [[ "$SD_HAVE_MEDIA" == 1 ]] && cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" 2>/dev/null || true
-        [[ "$SD_HAVE_MASK" == 1 ]] && cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE" 2>/dev/null || true
-        [[ "$SD_HAVE_ACME" == 1 ]] && cp -a "$SD_ACME_BACKUP" "$SD_ACME_SITE" 2>/dev/null || true
-        [[ "$SD_HAVE_CONFIG" == 1 ]] && cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" 2>/dev/null || true
-        [[ "$SD_HAVE_SETTINGS" == 1 ]] && cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" 2>/dev/null || true
+        # Every restore is checked: a failed cp/rm/ln/install marks the rollback
+        # as partial, but never stops the remaining independent restores.
+        if [[ "$had_cert" == 1 ]] && ! cp -a "$SD_CERT_BACKUP" "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null; then rc=1; fi
+        if [[ "$had_key" == 1 ]] && ! cp -a "$SD_KEY_BACKUP" "$ROOT_DIR/tls/privkey.pem" 2>/dev/null; then rc=1; fi
+        if [[ "$SD_HAVE_MEDIA" == 1 ]] && ! cp -a "$SD_MEDIA_BACKUP" "$SD_MEDIA_SITE" 2>/dev/null; then rc=1; fi
+        if [[ "$SD_HAVE_MASK" == 1 ]] && ! cp -a "$SD_MASK_BACKUP" "$SD_MASK_SITE" 2>/dev/null; then rc=1; fi
+        if [[ "$SD_HAVE_ACME" == 1 ]] && ! cp -a "$SD_ACME_BACKUP" "$SD_ACME_SITE" 2>/dev/null; then rc=1; fi
+        if [[ "$SD_HAVE_CONFIG" == 1 ]] && ! cp -a "$SD_CONFIG_BACKUP" "$CONFIG_FILE" 2>/dev/null; then rc=1; fi
+        if [[ "$SD_HAVE_SETTINGS" == 1 ]] && ! cp -a "$SD_SETTINGS_BACKUP" "$SETTINGS_FILE" 2>/dev/null; then rc=1; fi
         # server-address and .settings must return to their original state:
         # restored when they existed, removed when they did not.
-        [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]] \
-            && cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || true
-        [[ "$SD_HAVE_ADDRESS" == 1 ]] || rm -f "$ROOT_DIR/server-address"
-        [[ "$SD_HAVE_SETTINGS" == 1 ]] || rm -f "$SETTINGS_FILE"
+        if [[ -n "$SD_ADDRESS_BACKUP" && -f "$SD_ADDRESS_BACKUP" ]]; then
+            cp -a "$SD_ADDRESS_BACKUP" "$ROOT_DIR/server-address" 2>/dev/null || rc=1
+        fi
+        [[ "$SD_HAVE_ADDRESS" == 1 ]] || rm -f "$ROOT_DIR/server-address" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_SETTINGS" == 1 ]] || rm -f "$SETTINGS_FILE" 2>/dev/null || rc=1
         # Files that did not exist must NOT be recreated by the rollback.
-        [[ "$SD_HAVE_MEDIA" == 1 ]] || rm -f "$SD_MEDIA_SITE"
-        [[ "$SD_HAVE_MASK" == 1 ]] || rm -f "$SD_MASK_SITE"
-        [[ "$SD_HAVE_ACME" == 1 ]] || rm -f "$SD_ACME_SITE"
-        [[ "$SD_HAVE_CONFIG" == 1 ]] || rm -f "$CONFIG_FILE"
-        [[ "$SD_HAVE_CERT" == 1 ]] || rm -f "$ROOT_DIR/tls/fullchain.pem"
-        [[ "$SD_HAVE_KEY" == 1 ]] || rm -f "$ROOT_DIR/tls/privkey.pem"
-        [[ "$SD_HAVE_MEDIA_LINK" == 1 ]] && sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_TARGET" || rm -f "$SD_MEDIA_LINK"
-        [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_TARGET" || rm -f "$SD_MASK_LINK"
-        [[ "$SD_HAVE_ACME_LINK" == 1 ]] && sd_link "$SD_ACME_LINK" "$SD_ACME_TARGET" || rm -f "$SD_ACME_LINK"
+        [[ "$SD_HAVE_MEDIA" == 1 ]] || rm -f "$SD_MEDIA_SITE" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_MASK" == 1 ]] || rm -f "$SD_MASK_SITE" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_ACME" == 1 ]] || rm -f "$SD_ACME_SITE" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_CONFIG" == 1 ]] || rm -f "$CONFIG_FILE" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_CERT" == 1 ]] || rm -f "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null || rc=1
+        [[ "$SD_HAVE_KEY" == 1 ]] || rm -f "$ROOT_DIR/tls/privkey.pem" 2>/dev/null || rc=1
+        # Symlinks: restore the original target when one existed, remove the
+        # created link otherwise. A failing ln/rm is a partial-rollback signal.
+        if [[ "$SD_HAVE_MEDIA_LINK" == 1 ]]; then
+            ln -sfn "$SD_MEDIA_TARGET" "$SD_MEDIA_LINK" 2>/dev/null || rc=1
+        else
+            rm -f "$SD_MEDIA_LINK" 2>/dev/null || rc=1
+        fi
+        if [[ "$SD_HAVE_MASK_LINK" == 1 ]]; then
+            ln -sfn "$SD_MASK_TARGET" "$SD_MASK_LINK" 2>/dev/null || rc=1
+        else
+            rm -f "$SD_MASK_LINK" 2>/dev/null || rc=1
+        fi
+        if [[ "$SD_HAVE_ACME_LINK" == 1 ]]; then
+            ln -sfn "$SD_ACME_TARGET" "$SD_ACME_LINK" 2>/dev/null || rc=1
+        else
+            rm -f "$SD_ACME_LINK" 2>/dev/null || rc=1
+        fi
 
         # ---- 2. Only now bring the ACTIVE configuration back in sync ----------
-        # Condition: managed Nginx was actually reloaded by this transaction
-        # (refresh_acme_vhost reloads even when Media Portal is disabled), and
-        # only in own-nginx mode. existing-webroot keeps full ownership outside us.
+        # Condition: managed Nginx was really reloaded by this transaction
+        # (SD_NGINX_TOUCHED, set from refresh_acme_vhost's status out-parameter
+        # only when the reload/restart completed), and only in own-nginx mode.
+        # existing-webroot keeps full ownership outside us. Nginx is brought
+        # back in sync even if some file restore failed (partial rollback).
         if [[ "$SD_NGINX_TOUCHED" == 1 && "$ACME_MODE" == "own-nginx" ]] && have nginx; then
             if ! nginx -t >/dev/null 2>&1; then
                 # Rollback on disk is already complete; report only the failure.
-                return 1
-            fi
-            if ! systemctl reload nginx >/dev/null 2>&1; then
-                return 1
-            fi
-            if ! systemctl is-active --quiet nginx; then
-                return 1
+                rc=1
+            elif ! systemctl reload nginx >/dev/null 2>&1; then
+                rc=1
+            elif ! systemctl is-active --quiet nginx; then
+                rc=1
             fi
         fi
-        return 0
+        return "$rc"
     }
     sd_fail() { local msg="$1"; if ! sd_restore; then die "$msg (partial rollback: check vhosts and Nginx)"; fi; die "$msg"; }
 
     # P1-3: ACME vhost must accept HTTP-01 for the NEW domain BEFORE certbot.
     # MEDIA_ENABLED is restored by load_settings_from_file, so the HTTP ->
     # HTTPS redirect and the ACME challenge survive a domain change.
+    # SD_NGINX_TOUCHED is derived from refresh_acme_vhost's status out-parameter,
+    # NOT from its exit code: it is 1 only when the managed Nginx was really
+    # reloaded/restarted. existing-webroot sets it to 0 explicitly — the foreign
+    # server keeps full ownership and must never be reloaded by our rollback.
     if [[ "$ACME_MODE" == "existing-webroot" ]]; then
+        SD_NGINX_TOUCHED=0
         verify_existing_webroot "$ACME_WEBROOT" "$domain" || sd_fail "HTTP-01 недоступен для $domain в существующем webroot."
-    elif refresh_acme_vhost "$domain" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$domain}" "$ACME_MODE"; then
-        SD_NGINX_TOUCHED=1
+    elif refresh_acme_vhost "$domain" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$domain}" "$ACME_MODE" sd_nginx_touched; then
+        SD_NGINX_TOUCHED="${sd_nginx_touched:-0}"
     else
         sd_fail "Не удалось обновить ACME vhost для $domain."
     fi

@@ -273,6 +273,13 @@ slice_uri() {
     out=$(build_vless_uri "uuid-1" "user@ex.com" "tls" "xhttp" 8443 2>&1)
     assert_contains "xhttp uri: type=xhttp" "type=xhttp" "$out"
     assert_contains "xhttp uri: path encoded" "path=%2Fa%2Fb" "$out"
+    # Review 4/P1: MASK_PATH=/a/b must reach python byte-for-byte, even on
+    # MSYS where a leading-slash argument is normally rewritten to a Windows
+    # path (A:\a\b). The exclusion is scoped inside uri_encode() itself.
+    local p_enc
+    p_enc=$(uri_encode "/a/b")
+    assert_eq "uri encode preserves posix path" "%2Fa%2Fb" "$p_enc"
+    assert_not_contains "uri encode no drive letter" "A:" "$p_enc"
     assert_contains "xhttp uri: host" "host=vpn.example.com" "$out"
     out=$(build_vless_uri "uuid-1" "user@ex.com" "reality" "tcp" 443 2>&1)
     assert_contains "reality uri: security=reality" "security=reality" "$out"
@@ -1846,7 +1853,7 @@ slice_v2_acme_domain() {
     needs_core "slice40" || return 0
     local d; d=$(tmp_dir)
     local nav="$d/sites-available" nel="$d/sites-enabled" stub="$d/stub"
-    mkdir -p "$nav" "$nel" "$stub"
+    mkdir -p "$nav" "$nel" "$stub" "$d/emptypath"
     printf 'FOREIGN-SITE\n' > "$nav/default"; printf 'FOREIGN2\n' > "$nav/other"
     cat > "$stub/nginx" <<EOF
 #!/bin/sh
@@ -1869,10 +1876,45 @@ EOF
     assert_eq "foreign other site preserved" 'FOREIGN2' "$(cat "$nav/other")"
     assert_contains "report names only our site" 'чужие sites не тронуты' "$out"
 
+    # ── Review 4/P1: SD_NGINX_TOUCHED must reflect an ACTUAL nginx reload ----
+    # The reload status is returned through an out-parameter (5th positional),
+    # never inferred from the exit code alone.
+    local sdstat_rel sdstat_nomiss sdstat_navdev rc_ra
+
+    sdstat_rel=""
+    PATH="$sp:$PATH" NGINX_SITES_AVAILABLE="$nav" NGINX_SITES_ENABLED="$nel" \
+        refresh_acme_vhost vpn.example.com /var/www/acme sub.example.com own-nginx sdstat_rel >/dev/null 2>&1
+    rc_ra=$?
+    assert_true "refresh acme: real reload succeeds" "$rc_ra" ""
+    assert_eq "refresh acme: real reload status=1" "1" "${sdstat_rel:-}"
+
+    # nginx absent (PATH has no nginx) — success but the reload status stays 0.
+    sdstat_nomiss=""
+    PATH="$(shell_path "$d/emptypath")" NGINX_SITES_AVAILABLE="$nav" NGINX_SITES_ENABLED="$nel" \
+        refresh_acme_vhost vpn.example.com /var/www/acme sub.example.com own-nginx sdstat_nomiss >/dev/null 2>&1
+    rc_ra=$?
+    assert_true "refresh acme: nginx missing still succeeds" "$rc_ra" ""
+    assert_eq "refresh acme: nginx missing status=0" "0" "${sdstat_nomiss:-}"
+
+    # sites-available missing (no nginx config tree) — success, status 0.
+    sdstat_navdev=""
+    PATH="$sp:$PATH" NGINX_SITES_AVAILABLE="$d/no-such-avail" NGINX_SITES_ENABLED="$nel" \
+        refresh_acme_vhost vpn.example.com /var/www/acme sub.example.com own-nginx sdstat_navdev >/dev/null 2>&1
+    rc_ra=$?
+    assert_true "refresh acme: no sites-available still succeeds" "$rc_ra" ""
+    assert_eq "refresh acme: no sites-available status=0" "0" "${sdstat_navdev:-}"
+
     local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
     local setdom; setdom=$(awk '/^  setdomain\)/,/^  subscription\)/' "$ROOT/xray-manager-subscription.sh")
     assert_contains "setdomain refreshes ACME vhost" 'refresh_acme_vhost' "$setdom"
     assert_contains "setdomain checks strict A records" 'check_a_records' "$setdom"
+    # Review 4/P1: the caller must (a) pass a status out-parameter and (b) derive
+    # SD_NGINX_TOUCHED from it — never assume a reload from the exit code.
+    assert_contains "setdomain passes reload status out-param" 'sd_nginx_touched' "$setdom"
+    assert_contains "setdomain derives touched from out-param" 'SD_NGINX_TOUCHED="${sd_nginx_touched:-0}"' "$setdom"
+    local ew_branch; ew_branch=$(printf '%s\n' "$setdom" | awk '/ACME_MODE" == "existing-webroot"/{f=1} /^    elif refresh_acme_vhost/{exit} f{print}')
+    assert_contains "setdomain existing-webroot resets touched" 'SD_NGINX_TOUCHED=0' "$ew_branch"
+    assert_not_contains "setdomain existing-webroot never calls refresh" 'refresh_acme_vhost' "$ew_branch"
     local refresh_line cert_line
     refresh_line=$(printf '%s\n' "$setdom" | grep -n 'refresh_acme_vhost' | head -1 | cut -d: -f1)
     cert_line=$(printf '%s\n' "$setdom" | grep -n 'certbot_certonly_run' | head -1 | cut -d: -f1)

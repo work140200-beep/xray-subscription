@@ -330,7 +330,12 @@ xray_access_verify_commands() {
 
 # ── Client URI generation ────────────────────────────────────────────────────
 uri_encode() {
-    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${1:-}"
+    # MSYS2/Git-for-Windows would mangle a POSIX arg such as MASK_PATH=/a/b
+    # into a Windows path (A:\a\b) before the native python ever sees it.
+    # The exclusion is scoped to this one python call so Linux behaviour is
+    # unchanged and other calls that really pass Windows paths stay intact.
+    MSYS2_ARG_CONV_EXCL='*' \
+        "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${1:-}"
 }
 
 # build_vless_uri UUID EMAIL SECURITY(tls|reality) TYPE(tcp|xhttp) PORT
@@ -435,7 +440,10 @@ parse_cascade_link() {
 }
 
 uri_encode_decode() {
-    "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "${1:-}"
+    # Same argument-conversion exclusion as uri_encode(): the value being
+    # unquoted may itself start with '/' on MSYS.
+    MSYS2_ARG_CONV_EXCL='*' \
+        "$PY_BIN" -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "${1:-}"
 }
 
 # Applies the parsed cascade to CONFIG_FILE without wiping routing.rules.
@@ -1649,15 +1657,29 @@ NGINX_EOF
 
 # P1-3: update ONLY the installer's own ACME vhost for a new/changed domain,
 # verify nginx config before reload, and never remove/replace foreign sites.
+# OUTVAR (5th, optional): name of a variable that receives the reload status —
+#  1  = this call really reloaded/restarted the MANAGED nginx;
+#  0  = success but nothing was reloaded (nginx absent, no sites-available,
+#       or the reload was not applicable), so callers must NOT plan an nginx
+#       rollback based on this call. The exit status stays 0 in both cases so
+#       the certificate flow is not aborted for a missing vhost tree.
 refresh_acme_vhost() {
-    local domain="$1" webroot="$2" subs="${3:-}" mode="${4:-own-nginx}"
+    local domain="$1" webroot="$2" subs="${3:-}" mode="${4:-own-nginx}" outvar="${5:-}"
     [[ -n "$domain" && -n "$webroot" ]] || { core_err "Не заданы домен или webroot ACME."; return 1; }
-    have nginx || { printf 'nginx не установлен — vhost не меняем (режим %s).\n' "$mode"; return 0; }
+    have nginx || {
+        printf 'nginx не установлен — vhost не меняем (режим %s).\n' "$mode"
+        [[ -n "$outvar" ]] && printf -v "$outvar" '0'
+        return 0
+    }
     local site="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
     local link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
     # Isolated/stub environments have no nginx config tree: skip vhost write,
     # do not fail the certificate flow. A real install always has the directory.
-    [[ -d "$(dirname "$site")" ]] || { printf 'nginx sites-available отсутствует — vhost не меняем.\n'; return 0; }
+    [[ -d "$(dirname "$site")" ]] || {
+        printf 'nginx sites-available отсутствует — vhost не меняем.\n'
+        [[ -n "$outvar" ]] && printf -v "$outvar" '0'
+        return 0
+    }
     local tmp; tmp=$(mktemp) || return 1
     gen_acme_vhost "$domain" "$webroot" "$subs" "${MEDIA_ENABLED:-0}" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
@@ -1665,6 +1687,8 @@ refresh_acme_vhost() {
     ln -sfn "$site" "$link" || return 1
     nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после обновления ACME vhost."; return 1; }
     systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || return 1
+    # The reload/restart really completed: report it to the caller.
+    [[ -n "$outvar" ]] && printf -v "$outvar" '1'
     printf 'ACME vhost обновлён для %s (только наш сайт, чужие sites не тронуты).\n' "$domain"
     return 0
 }

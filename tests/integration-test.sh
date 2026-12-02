@@ -1228,6 +1228,76 @@ assert_contains "rollback D: partial rollback reported" 'partial rollback' "$sd_
 assert_eq "rollback D: old vhost restored" "$(sha256sum "$SD_AVAIL/xray-acme" | cut -d' ' -f1)" "$acme_hash_d"
 assert_eq "rollback D: absent mask still absent" "no" "$([[ -f "$SD_AVAIL/xray-mask" ]] && echo yes || echo no)"
 assert_contains "rollback D: cert still old" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+
+# --- Review 4, Case F: one vhost restore FAILS; others still restore and the
+#     nginx rollback is NOT skipped; sd_restore returns error -> partial rollback.
+# The SD_STUB/cp wrapper below fails ONLY the restore copy whose destination is
+# exactly $SD_AVAIL/xray-acme and only while SD_RESTORE_FAIL_VHOST is exported.
+real_cp=$(command -v cp)
+cat > "$SD_STUB/cp" <<EOF2
+#!/bin/bash
+# test-only: fail exactly the ACME-vhost restore when enabled
+last="\${@: -1}"
+if [[ -n "\${SD_RESTORE_FAIL_VHOST:-}" && "\$last" == "$SD_AVAIL/xray-acme" ]]; then
+  printf 'cp FAILED %s\n' "\$last" >> "$SD_LOG"
+  exit 1
+fi
+exec "$real_cp" "\$@"
+EOF2
+chmod +x "$SD_STUB/cp"
+# Setup mirrors case D: media portal on, own-nginx, ACME vhost+symlink exist.
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+gen_acme_vhost vpn.example.com "$SD_WEB" vpn.example.com 1 > "$SD_AVAIL/xray-acme" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
+rm -f "$SD_AVAIL/xray-mask"
+acme_link_f=$(readlink "$SD_ENABLED/xray-acme")
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1 SD_RESTORE_FAIL_VHOST=1
+sd_f_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_f_rc=$?
+unset SD_CERTBOT_FAIL SD_RESTORE_FAIL_VHOST
+assert_false "rollback F: failure returned" "$sd_f_rc"
+assert_contains "rollback F: partial rollback reported" 'partial rollback' "$sd_f_out"
+assert_contains "rollback F: cp failure observed" 'cp FAILED' "$(cat "$SD_LOG")"
+assert_contains "rollback F: cert still restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "rollback F: key still restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_contains "rollback F: settings domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+assert_contains "rollback F: media vhost restored" 'vpn.example.com' "$(cat "$SD_AVAIL/xray-media-portal")"
+assert_eq "rollback F: symlink restored to original target" "$acme_link_f" "$(readlink "$SD_ENABLED/xray-acme")"
+assert_contains "rollback F: nginx rollback not skipped after file failure" 'reload nginx' "$(cat "$SD_LOG")"
+assert_contains "rollback F: failed vhost not silently restored" 'new.example.com' "$(cat "$SD_AVAIL/xray-acme")"
+rm -f "$SD_STUB/cp"
+
+# --- Review 4, Case E: nginx ABSENT -> success but SD_NGINX_TOUCHED must stay
+#     0, so the rollback performs NO reload and reports no partial rollback. ---
+SD_E_STUB="$SCRATCH/ngxless-stub"; mkdir -p "$SD_E_STUB"
+cat > "$SD_E_STUB/certbot" <<'EOF2'
+#!/bin/bash
+[ "${SD_CERTBOT_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF2
+cp "$SD_STUB/fake-python" "$SD_E_STUB/fake-python"
+chmod +x "$SD_E_STUB"/*
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+printf 'vpn.example.com\n' > "$ETC/server-address"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+# No nginx on PATH at all: not $SD_STUB, not the shared $STUB, not the host.
+sd_e_out=$(printf 'new.example.com\n' | PATH="$(shell_path "$SD_E_STUB"):$PATH" \
+  USERS_FILE="$USERS_FILE" SETTINGS_FILE="$SETTINGS_FILE" CONFIG_FILE="$CONFIG_FILE" \
+  XRAY_ETC="$ETC" ROOT_DIR="$ETC" PY_BIN="$SD_E_STUB/fake-python" \
+  NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
+  ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
+  MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
+  bash "$BIN/xrayctl" setdomain 2>&1); sd_e_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback E: failure returned" "$sd_e_rc"
+assert_contains "rollback E: cert error explained" 'Не удалось перевыпустить сертификат' "$sd_e_out"
+assert_not_contains "rollback E: no partial rollback (nothing to reload)" 'partial rollback' "$sd_e_out"
+assert_not_contains "rollback E: nginx never reloaded" 'reload nginx' "$(cat "$SD_LOG")"
+assert_contains "rollback E: cert still restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_contains "rollback E: key still restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

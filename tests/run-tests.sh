@@ -1945,6 +1945,16 @@ EOF
     # Review 5/P1: enabled-path state distinguishes absent/symlink/regular file.
     assert_contains "setdomain snapshots enabled-path states" 'sd_snap_link SD_MEDIA_LINK_STATE' "$setdom"
     assert_contains "setdomain restores enabled-path states" 'sd_restore_link "$SD_MEDIA_LINK_STATE"' "$setdom"
+    # Review 6/P2: a foreign regular file/directory at an enabled path that
+    # must be relinked refuses setdomain BEFORE any change (no certbot/reload).
+    assert_contains "setdomain refuses media link conflict" 'sd_link_conflict "$SD_MEDIA_LINK_STATE"' "$setdom"
+    assert_contains "setdomain refuses mask link conflict" 'sd_link_conflict "$SD_MASK_LINK_STATE"' "$setdom"
+    local lc_pos mc_pos
+    lc_pos=$(printf '%s\n' "$setdom" | grep -n 'sd_link_conflict "$SD_MEDIA_LINK_STATE"' | cut -d: -f1)
+    mc_pos=$(printf '%s\n' "$setdom" | grep -n 'refresh_acme_vhost "\$domain"' | head -1 | cut -d: -f1)
+    assert_true "setdomain conflict check precedes ACME refresh" "$([[ -n "$lc_pos" && -n "$mc_pos" && "$lc_pos" -lt "$mc_pos" ]] && echo 0 || echo 1)" ""
+    assert_contains "setdomain conflict check names the path" '$p существует и не является symlink' "$setdom"
+    assert_contains "setdomain conflict check is a die (no success output)" 'чужой объект не изменяем, смена домена прервана' "$setdom"
     local refresh_line cert_line
     refresh_line=$(printf '%s\n' "$setdom" | grep -n 'refresh_acme_vhost' | head -1 | cut -d: -f1)
     cert_line=$(printf '%s\n' "$setdom" | grep -n 'certbot_certonly_run' | head -1 | cut -d: -f1)

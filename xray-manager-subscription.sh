@@ -3832,6 +3832,23 @@ case "$cmd" in
     sd_snap_link SD_MASK_LINK_STATE SD_MASK_TARGET SD_MASK_FILE_BACKUP "$SD_MASK_LINK" || die "Не удалось зафиксировать исходное состояние symlink fallback."
     sd_snap_link SD_ACME_LINK_STATE SD_ACME_TARGET SD_ACME_FILE_BACKUP "$SD_ACME_LINK" || die "Не удалось зафиксировать исходное состояние ACME symlink."
 
+    # P2: a foreign REGULAR FILE or DIRECTORY at an enabled path that setdomain
+    # must (re)link is an unresolved conflict: the active Media Portal / REALITY
+    # vhost cannot get the new domain without replacing that foreign object.
+    # Refuse BEFORE any change is made — no ACME vhost write, no certbot, no
+    # reload, nothing to roll back. The foreign object is never touched.
+    sd_link_conflict() { # state path what — safe refusal on state 2/3
+        local st="$1" p="$2" what="$3"
+        [[ "$st" == 2 || "$st" == 3 ]] || return 0
+        die "$what: $p существует и не является symlink (обычный файл или каталог) — чужой объект не изменяем, смена домена прервана. Устраните конфликт вручную."
+    }
+    if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
+        sd_link_conflict "$SD_MEDIA_LINK_STATE" "$SD_MEDIA_LINK" "Медиапортал"
+        if [[ "$SECURITY" == reality ]]; then
+            sd_link_conflict "$SD_MASK_LINK_STATE" "$SD_MASK_LINK" "REALITY fallback"
+        fi
+    fi
+
     if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp) || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
     if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp) || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
     if [[ -f "$SD_ACME_SITE" ]]; then SD_HAVE_ACME=1; SD_ACME_BACKUP=$(mktemp) || die "Не удалось создать бэкап ACME vhost."; cp -a "$SD_ACME_SITE" "$SD_ACME_BACKUP" || die "Не удалось сохранить ACME vhost."; fi

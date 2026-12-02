@@ -1351,8 +1351,11 @@ assert_contains "rollback G: foreign file content intact" 'MY-OWN-ACME-FILE' "$(
 assert_not_contains "rollback G: nginx not reloaded (refresh refused)" 'reload nginx' "$(cat "$SD_LOG")"
 assert_not_contains "rollback G: no partial rollback" 'partial rollback' "$sd_g_out"
 
-# --- Review 5, Case H: foreign regular file at sites-enabled/xray-media-portal;
-#     certbot fails later -> rollback must preserve the file, reload still runs. ---
+# --- Review 5, Case H: foreign regular file at sites-enabled/xray-media-portal
+#     with MEDIA DISABLED (a conflict there now safely refuses up front — see
+#     cases L1/L2): certbot fails later -> the file must survive the full
+#     state-2 rollback and the reload must still run. ---
+sed -i 's/^media_portal: .*/media_portal: 0/' "$SETTINGS_FILE"
 printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
 ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
 rm -f "$SD_ENABLED/xray-media-portal"; printf 'MY-MEDIA-FILE\n' > "$SD_ENABLED/xray-media-portal"
@@ -1371,9 +1374,14 @@ assert_contains "rollback H: nginx rolled back after restore" 'reload nginx' "$(
 assert_not_contains "rollback H: no partial rollback" 'partial rollback' "$sd_h_out"
 assert_eq "rollback H: absent mask link still absent" "no" "$([[ -e "$SD_ENABLED/xray-mask" || -L "$SD_ENABLED/xray-mask" ]] && echo yes || echo no)"
 
-# --- Review 5, Case I: foreign regular file at sites-enabled/xray-mask. -------
-sed -i 's/^security: .*/security: reality/' "$SETTINGS_FILE"
+# --- Review 5, Case I: foreign regular file at sites-enabled/xray-mask, TLS
+#     mode (in REALITY mode a mask conflict now safely refuses up front — see
+#     cases L3/L4): the file must survive the full state-2 rollback. ---------
+sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
 printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+# Media link must be a healthy symlink here: H left a foreign file there.
+rm -f "$SD_ENABLED/xray-media-portal"; ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
 rm -f "$SD_ENABLED/xray-mask"; printf 'MY-MASK-FILE\n' > "$SD_ENABLED/xray-mask"
 gen_mask_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 1 > "$SD_AVAIL/xray-mask" 2>/dev/null || true
 i_hash=$(sha256sum "$SD_ENABLED/xray-mask" | cut -d' ' -f1)
@@ -1455,6 +1463,69 @@ assert_not_contains "rollback K2: no false success message" 'Домен обно
 assert_eq "rollback K2: original symlink target restored" "$k2_target" "$(readlink "$SD_ENABLED/xray-mask")"
 assert_contains "rollback K2: nginx rolled back after file restore" 'reload nginx' "$(cat "$SD_LOG")"
 assert_not_contains "rollback K2: full rollback (no partial)" 'partial rollback' "$sd_k2_out"
+
+# --- Review 6 (P2): an unresolved conflict at an ENABLED path that setdomain
+#     must (re)link refuses the operation BEFORE any change: no ACME vhost
+#     write, no certbot, no reload, nothing modified, no partial rollback. ---
+# Successful certbot is irrelevant here: the refusal happens earlier.
+printf 'vpn.example.com\n' > "$ETC/server-address"
+sd_refuse_case() { # label path_fragment — shared assertions for the four refusal scenarios
+  local label="$1" frag="$2"
+  sd_refuse_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_refuse_rc=$?
+  assert_false "refusal $label: failure returned" "$sd_refuse_rc"
+  assert_contains "refusal $label: conflict explained" 'не является symlink' "$sd_refuse_out"
+  assert_contains "refusal $label: path named" "$frag" "$sd_refuse_out"
+  assert_not_contains "refusal $label: no false success" 'Домен обновлён' "$sd_refuse_out"
+  assert_not_contains "refusal $label: no partial rollback" 'partial rollback' "$sd_refuse_out"
+  assert_eq "refusal $label: nothing executed (no reload/restart)" "0" "$(wc -l < "$SD_LOG" 2>/dev/null || echo ERR)"
+  assert_contains "refusal $label: cert unchanged" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+  assert_contains "refusal $label: key unchanged" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+  assert_contains "refusal $label: settings domain unchanged" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
+  assert_contains "refusal $label: server address unchanged" 'vpn.example.com' "$(cat "$ETC/server-address")"
+}
+sd_refuse_prep() { # common setup for refusal scenarios
+  printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+  mkdir -p "$SD_LE/new.example.com"
+  printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"; printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+  ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+}
+# L1: Media Portal enabled, xray-media-portal is a foreign REGULAR FILE.
+sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+sd_refuse_prep
+rm -f "$SD_ENABLED/xray-media-portal"; printf 'MY-MEDIA-FILE\n' > "$SD_ENABLED/xray-media-portal"
+l1_hash=$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)
+: > "$SD_LOG"
+sd_refuse_case "L1 media regular file" "xray-media-portal"
+assert_eq "refusal L1: foreign file preserved" "$l1_hash" "$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)"
+assert_contains "refusal L1: file content intact" 'MY-MEDIA-FILE' "$(cat "$SD_ENABLED/xray-media-portal")"
+# L2: Media Portal enabled, xray-media-portal is a foreign DIRECTORY.
+printf 'vpn.example.com\n' > "$ETC/server-address"
+sd_refuse_prep
+rm -rf "$SD_ENABLED/xray-media-portal"; mkdir -p "$SD_ENABLED/xray-media-portal"
+: > "$SD_LOG"
+sd_refuse_case "L2 media directory" "xray-media-portal"
+assert_eq "refusal L2: directory not deleted" "yes" "$([[ -d "$SD_ENABLED/xray-media-portal" && ! -L "$SD_ENABLED/xray-media-portal" ]] && echo yes || echo no)"
+# L3: REALITY enabled, xray-mask is a foreign REGULAR FILE.
+sed -i 's/^security: .*/security: reality/' "$SETTINGS_FILE"
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'vpn.example.com\n' > "$ETC/server-address"
+sd_refuse_prep
+rm -rf "$SD_ENABLED/xray-media-portal"; ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
+rm -f "$SD_ENABLED/xray-mask"; printf 'MY-MASK-FILE\n' > "$SD_ENABLED/xray-mask"
+l3_hash=$(sha256sum "$SD_ENABLED/xray-mask" | cut -d' ' -f1)
+: > "$SD_LOG"
+sd_refuse_case "L3 mask regular file" "xray-mask"
+assert_eq "refusal L3: foreign file preserved" "$l3_hash" "$(sha256sum "$SD_ENABLED/xray-mask" | cut -d' ' -f1)"
+assert_contains "refusal L3: file content intact" 'MY-MASK-FILE' "$(cat "$SD_ENABLED/xray-mask")"
+# L4: REALITY enabled, xray-mask is a foreign DIRECTORY.
+printf 'vpn.example.com\n' > "$ETC/server-address"
+sd_refuse_prep
+rm -f "$SD_ENABLED/xray-mask"; mkdir -p "$SD_ENABLED/xray-mask"
+: > "$SD_LOG"
+sd_refuse_case "L4 mask directory" "xray-mask"
+assert_eq "refusal L4: directory not deleted" "yes" "$([[ -d "$SD_ENABLED/xray-mask" && ! -L "$SD_ENABLED/xray-mask" ]] && echo yes || echo no)"
+sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
 
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

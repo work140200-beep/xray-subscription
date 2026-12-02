@@ -64,6 +64,14 @@ assert_not_contains() { if [[ "$3" != *"$2"* ]]; then ok "$1"; else bad "$1" "un
 assert_false() { if [[ "$2" != 0 ]]; then ok "$1"; else bad "$1" "expected failure but succeeded"; fi; }
 
 # ── stubs (never touch the host) ─────────────────────────────────────────────
+# shellcheck source=canary.sh
+source "$(dirname "$0")/canary.sh"
+# Baseline of the critical host files BEFORE any dangerous scenario: proves
+# the suite leaves them untouched. Only metadata and hashes are recorded.
+CANARY_BEFORE="$SCRATCH/canary-before.txt"
+CANARY_FILES=()
+mapfile -t CANARY_FILES < <(canary_critical_files)
+canary_host_present && canary_snap "$CANARY_BEFORE" "${CANARY_FILES[@]}"
 cat > "$STUB/systemctl" <<'EOF'
 #!/bin/bash
 [[ "$1" == "is-active" ]] && exit 0
@@ -126,6 +134,16 @@ open(dst,'w',encoding='utf-8',newline='\n').write(body)
 PY
 if [[ ! -s "$BIN/xrayctl" ]]; then bad "extract xrayctl" "empty"; else ok "extract xrayctl"; fi
 chmod +x "$BIN/xrayctl"
+# ── Pre-isolation assertions on the spliced xrayctl (BEFORE any scenario):
+#    no vhost/symlink path reachable by a test call may resolve to a real
+#    host location. Every nginx default must have been redirected by the
+#    splice, and the ROOT_DIR/BIN_DIR/lib.sh anchors must point to scratch.
+#    The post-test canary is a safety net, not a substitute for this.
+assert_not_contains "splice: no nginx default left in xrayctl" ':-/etc/nginx' "$(cat "$BIN/xrayctl")"
+assert_not_contains "splice: no xray-etc default left in xrayctl" ':-/usr/local/etc/xray' "$(cat "$BIN/xrayctl")"
+assert_not_contains "splice: lib.sh source redirected" 'source /usr/local/etc/xray/lib.sh' "$(cat "$BIN/xrayctl")"
+assert_not_contains "splice: ROOT_DIR redirected" 'ROOT_DIR="/usr/local/etc/xray"' "$(cat "$BIN/xrayctl")"
+assert_not_contains "splice: BIN_DIR redirected" 'BIN_DIR="/usr/local/bin"' "$(cat "$BIN/xrayctl")"
 cp "$CORE" "$ETC/lib.sh"
 # Generate the REAL deploy-hook script; the stub certbot below executes it so
 # scenario C no longer depends on a certbot stub that never runs the hook.
@@ -1621,12 +1639,20 @@ assert_eq "L5: no temp artifacts after rollback" "0" "$(sd_ttmp_count)"
 rm -f "$SD_L5_PROBE"
 
 # ── Canary: on a host with a real prior installation, prove the suite never
-#    leaked into it. A scratch path must not be referenced anywhere sensitive,
-#    and real TLS cert files must still be valid certificates. ──────────────
-if [[ -d /etc/nginx || -d /usr/local/etc/xray ]]; then
-    leak=$(grep -rl "$SCRATCH" /etc/nginx /etc/letsencrypt /etc/sysctl.d \
-             /usr/local/etc/xray /usr/local/bin /var/www 2>/dev/null | head -3)
-    assert_eq "canary: no scratch references leaked to real host" "" "$leak"
+#    leaked into it. Symlink-aware (grep -r does not follow symlinked files;
+#    a sites-enabled symlink into scratch was a real production incident),
+#    plus a before/after metadata baseline of the critical host files, plus
+#    negative self-test fixtures of the canary itself (scratch-only). ───────
+canary_selftest "$SCRATCH"
+if canary_host_present; then
+    leak=$(canary_leak_scan "$SCRATCH" $CANARY_HOST_DIRS)
+    assert_eq "canary: no scratch references leaked to real host (incl. symlinks)" "" "$leak"
+    if [[ -f "$CANARY_BEFORE" ]]; then
+        CANARY_AFTER="$SCRATCH/canary-after.txt"
+        canary_snap "$CANARY_AFTER" "${CANARY_FILES[@]}"
+        d=$(canary_snap_check "$CANARY_BEFORE" "$CANARY_AFTER")
+        assert_eq "canary: critical host files unchanged (hash/mode/owner/target)" "" "$d"
+    fi
     if command -v openssl >/dev/null 2>&1; then
         for pem in /usr/local/etc/xray/tls/fullchain.pem \
                    /usr/local/etc/xray/tls-subs/fullchain.pem; do

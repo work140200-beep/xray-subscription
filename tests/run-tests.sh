@@ -35,7 +35,17 @@ else
 fi
 # Scratch paths must be readable by BOTH the MSYS shell and native Windows tools
 # (jq.exe/xray.exe/python3.exe). TMPDIR above is already a mixed C:/... path.
-make_tmp_dir() { mktemp -d "${TMPDIR%/}/xray-unit.XXXXXX"; }
+# Every unit scratch dir is registered in a file so the final leak scan can
+# check the EXACT paths even after the slice removed its directory (command
+# substitution would lose array side effects; a registry file survives).
+CANARY_REGISTRY="${TMPDIR%/}/xray-unit-registry.$$"
+: > "$CANARY_REGISTRY"
+make_tmp_dir() {
+    local d
+    d=$(mktemp -d "${TMPDIR%/}/xray-unit.XXXXXX")
+    printf '%s\n' "$d" >> "$CANARY_REGISTRY"
+    printf '%s' "$d"
+}
 tmp_dir() { make_tmp_dir; }
 
 PASS=0
@@ -72,6 +82,20 @@ assert_not_contains() {
 assert_true() { if [[ "$2" == "0" ]]; then ok "$1"; else bad "$1" "exit $2: ${3:-}"; fi; }
 assert_false() { if [[ "$2" != "0" ]]; then ok "$1"; else bad "$1" "expected failure but succeeded"; fi; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# ── Canary: on a host with a real prior installation, prove the suite never
+#    leaks into it. Baseline of the critical host files is taken BEFORE the
+#    slices run; see canary.sh for the guarantees. ──────────────────────────
+# shellcheck source=canary.sh
+source "$(dirname "$0")/canary.sh"
+CANARY_BEFORE="$(dirname "$0")/../.canary-unit-before.$$"
+CANARY_FILES=()
+mapfile -t CANARY_FILES < <(canary_critical_files)
+CANARY_TAKEN=no
+if canary_host_present; then
+    canary_snap "$CANARY_BEFORE" "${CANARY_FILES[@]}"
+    CANARY_TAKEN=yes
+fi
 
 needs_core() {
     if ! declare -f parse_transport_selection >/dev/null 2>&1; then
@@ -2894,12 +2918,25 @@ esac
 
 printf '\n========================================\n'
 # ── Canary: on a host with a real prior installation, prove the suite never
-#    leaked into it (real dirs exist and unit tests run against real defaults
-#    only by accident). ─────────────────────────────────────────────────────
-if [[ -d /usr/local/etc/xray || -d /etc/nginx ]]; then
-    leak=$(grep -rl 'xray-unit\.' /etc/nginx /etc/letsencrypt /etc/sysctl.d \
-             /usr/local/etc/xray /usr/local/bin /var/www 2>/dev/null | head -3)
-    assert_eq "canary: no unit-scratch references leaked to real host" "" "$leak"
+#    leaked into it. Symlink-aware scan over the registered unit scratch dirs
+#    (grep -r alone misses symlinked files — a real production incident shape),
+#    before/after metadata baseline of the critical host files, and negative
+#    self-test fixtures of the canary itself (scratch-only). ────────────────
+canary_selftest "$(make_tmp_dir)"
+if canary_host_present; then
+    leak=""
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        leak+="$(canary_leak_scan "$d" $CANARY_HOST_DIRS)"
+    done < "$CANARY_REGISTRY"
+    assert_eq "canary: no unit-scratch references leaked to real host (incl. symlinks)" "" "$leak"
+    if [[ "$CANARY_TAKEN" == yes && -f "$CANARY_BEFORE" ]]; then
+        CANARY_AFTER="$(dirname "$0")/../.canary-unit-after.$$"
+        canary_snap "$CANARY_AFTER" "${CANARY_FILES[@]}"
+        d=$(canary_snap_check "$CANARY_BEFORE" "$CANARY_AFTER")
+        assert_eq "canary: critical host files unchanged (hash/mode/owner/target)" "" "$d"
+        rm -f "$CANARY_AFTER"
+    fi
     if command -v openssl >/dev/null 2>&1; then
         for pem in /usr/local/etc/xray/tls/fullchain.pem \
                    /usr/local/etc/xray/tls-subs/fullchain.pem; do
@@ -2909,6 +2946,7 @@ if [[ -d /usr/local/etc/xray || -d /etc/nginx ]]; then
         done
     fi
 fi
+rm -f "$CANARY_BEFORE" "$CANARY_REGISTRY"
 printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED_NAMES" ]] && printf 'FAILED:%s\n' "$FAILED_NAMES"
 [[ "$FAIL" -eq 0 ]]

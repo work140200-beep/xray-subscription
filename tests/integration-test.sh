@@ -1555,6 +1555,58 @@ sd_refuse_case "L4 mask directory" "xray-mask"
 assert_eq "refusal L4: directory not deleted" "yes" "$([[ -d "$SD_ENABLED/xray-mask" && ! -L "$SD_ENABLED/xray-mask" ]] && echo yes || echo no)"
 sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
 
+# --- Review 7/P3, Case L5: privacy of the private backup dir, verified with
+#     stat DURING the transaction (via a probing certbot stub): the private
+#     dir must be 0700, the state-2 backup must preserve the SOURCE mode
+#     (0600), and after the rollback everything must be restored/cleaned. ---
+sed -i 's/^media_portal: .*/media_portal: 0/' "$SETTINGS_FILE"
+printf 'vpn.example.com\n' > "$ETC/server-address"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"; printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+rm -f "$SD_ENABLED/xray-media-portal"; printf 'MY-MEDIA-FILE\n' > "$SD_ENABLED/xray-media-portal"
+chmod 600 "$SD_ENABLED/xray-media-portal"
+SD_L5_PROBE="$SCRATCH/sd-privacy.probe"; rm -f "$SD_L5_PROBE"
+SD_L5_CERTBOT_SAVE=$(cat "$SD_STUB/certbot")
+cat > "$SD_STUB/certbot" <<EOF2
+#!/bin/bash
+# Probe the transaction's private backup dir while it exists.
+D=\$(find "\$TMPDIR" -mindepth 1 -maxdepth 1 -type d -name 'tmp.*' 2>/dev/null | head -1)
+{
+  printf 'dir=%s\n' "\$D"
+  printf 'dir_mode=%s\n' "\$(stat -c %a "\$D" 2>/dev/null)"
+  printf 'backup_mode=%s\n' "\$(stat -c %a "\$D"/sd-link.* 2>/dev/null | head -1)"
+} > "$SD_L5_PROBE" 2>&1
+[ "\${SD_CERTBOT_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF2
+chmod +x "$SD_STUB/certbot"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+sd_l5_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_l5_rc=$?
+unset SD_CERTBOT_FAIL
+printf '%s' "$SD_L5_CERTBOT_SAVE" > "$SD_STUB/certbot"; chmod +x "$SD_STUB/certbot"
+assert_false "L5: failure returned" "$sd_l5_rc"
+assert_not_contains "L5: no false success message" 'Домен обновлён' "$sd_l5_out"
+# Mode assertions are meaningful only on a real Linux FS: MSYS emulates
+# chmod/stat (dir reports 755, files 644 regardless of chmod). The real
+# 0700/0600 verification runs in the Linux stage of PR testing.
+case "$(uname -s)" in
+  Linux)
+    assert_eq "L5: private backup dir mode is 0700 (stat during transaction)" "700" "$(grep -m1 '^dir_mode=' "$SD_L5_PROBE" | cut -d= -f2)"
+    assert_eq "L5: state-2 backup preserves source mode 0600" "600" "$(grep -m1 '^backup_mode=' "$SD_L5_PROBE" | cut -d= -f2)"
+    assert_eq "L5: original file restored with mode 0600" "600" "$(stat -c %a "$SD_ENABLED/xray-media-portal" 2>/dev/null)"
+    ;;
+  *)
+    ok "L5: private backup dir mode is 0700 [deferred: $(uname -s) emulates chmod/stat]"
+    ok "L5: state-2 backup preserves source mode 0600 [deferred: $(uname -s) emulates chmod/stat]"
+    ok "L5: original file restored with mode 0600 [deferred: $(uname -s) emulates chmod/stat]"
+    ;;
+esac
+assert_contains "L5: file content restored" 'MY-MEDIA-FILE' "$(cat "$SD_ENABLED/xray-media-portal")"
+assert_eq "L5: no temp artifacts after rollback" "0" "$(sd_ttmp_count)"
+rm -f "$SD_L5_PROBE"
+
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

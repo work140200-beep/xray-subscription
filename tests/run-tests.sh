@@ -48,6 +48,35 @@ make_tmp_dir() {
 }
 tmp_dir() { make_tmp_dir; }
 
+# ── Guaranteed cleanup of every temp artifact of THIS run (EXIT trap) ────────
+# Removes the canary baseline files, the scratch-dir registry and any leftover
+# registered xray-unit.* directories (e.g. the canary_selftest parent, whose
+# registry entry keeps the EXACT original path for the leak scan and is only
+# removed afterwards). Idempotent: repeated calls are no-ops. A registered
+# path is removed ONLY when its parent directory is exactly this run's TMPDIR
+# and its basename matches xray-unit.* — arbitrary registry entries are never
+# deleted. The trap must not swallow the suite's real exit status, so it never
+# calls exit and always returns 0.
+cleanup_unit_artifacts() {
+    local tmpbase="${TMPDIR%/}" d parent base
+    rm -f "${CANARY_BEFORE:-}" "${CANARY_AFTER:-}" 2>/dev/null
+    if [[ -n "${CANARY_REGISTRY:-}" && -f "$CANARY_REGISTRY" ]]; then
+        while IFS= read -r d; do
+            [[ -n "$d" ]] || continue
+            parent=$(dirname "$d"); base=$(basename "$d")
+            [[ "$parent" == "$tmpbase" && "$base" == xray-unit.* ]] || continue
+            rm -rf "$d" 2>/dev/null
+        done < "$CANARY_REGISTRY"
+        rm -f "$CANARY_REGISTRY" 2>/dev/null
+    fi
+    return 0
+}
+# No pre-existing traps in this suite (verified); a single EXIT trap covers
+# normal completion, early dispatch exits and any mid-suite failure. The
+# registry and all registered scratch dirs stay intact until the post-suite
+# canary_leak_scan has read them — the trap fires only at shell exit.
+trap cleanup_unit_artifacts EXIT
+
 PASS=0
 FAIL=0
 FAILED_NAMES=""
@@ -2923,6 +2952,9 @@ printf '\n========================================\n'
 #    before/after metadata baseline of the critical host files, and negative
 #    self-test fixtures of the canary itself (scratch-only). ────────────────
 canary_selftest "$(make_tmp_dir)"
+# The selftest removes its own canary-fixtures subtree; the PARENT xray-unit.*
+# directory (registered above) is removed by cleanup_unit_artifacts — never
+# before the selftest and the post-suite leak scan have finished.
 if canary_host_present; then
     leak=""
     while IFS= read -r d; do
@@ -2946,7 +2978,10 @@ if canary_host_present; then
         done
     fi
 fi
-rm -f "$CANARY_BEFORE" "$CANARY_REGISTRY"
+# Explicit cleanup after the canary has read the registry and scanned the
+# registered dirs; the EXIT trap repeats it harmlessly (idempotent) and also
+# covers early/abnormal exits before this line.
+cleanup_unit_artifacts
 printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED_NAMES" ]] && printf 'FAILED:%s\n' "$FAILED_NAMES"
 [[ "$FAIL" -eq 0 ]]

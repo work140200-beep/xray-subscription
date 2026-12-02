@@ -1866,6 +1866,10 @@ exit 0
 EOF
     chmod +x "$stub/nginx" "$stub/systemctl"
     local sp; sp=$(shell_path "$stub")
+    # MSYS/Git-for-Windows: ln -sfn silently COPIES without nativestrict, which
+    # would turn the enabled path into a regular file instead of a symlink.
+    local msys_was="${MSYS:-}"
+    export MSYS=winsymlinks:nativestrict
     local out rc
     out=$(PATH="$sp:$PATH" NGINX_SITES_AVAILABLE="$nav" NGINX_SITES_ENABLED="$nel" \
         refresh_acme_vhost vpn.example.com /var/www/acme sub.example.com own-nginx 2>&1); rc=$?
@@ -1904,6 +1908,25 @@ EOF
     assert_true "refresh acme: no sites-available still succeeds" "$rc_ra" ""
     assert_eq "refresh acme: no sites-available status=0" "0" "${sdstat_navdev:-}"
 
+    # Review 5/P1: a foreign REGULAR file at the enabled link path must be
+    # refused by refresh_acme_vhost(), never silently replaced by a symlink.
+    rm -f "$nel/xray-acme"; printf 'FOREIGN-ENABLED-FILE\n' > "$nel/xray-acme"
+    local rf_hash; rf_hash=$(sha256sum "$nel/xray-acme" | cut -d' ' -f1)
+    local rf_rc sdstat_refuse
+    sdstat_refuse=""
+    PATH="$sp:$PATH" NGINX_SITES_AVAILABLE="$nav" NGINX_SITES_ENABLED="$nel" \
+        refresh_acme_vhost vpn.example.com /var/www/acme sub.example.com own-nginx sdstat_refuse >"$d/rf.out" 2>&1
+    rf_rc=$?
+    assert_false "refresh acme: refuses foreign regular file at enabled path" "$rf_rc"
+    assert_contains "refresh acme: refusal explained" 'не является symlink' "$(cat "$d/rf.out")"
+    assert_eq "refresh acme: foreign file content preserved" "$rf_hash" "$(sha256sum "$nel/xray-acme" | cut -d' ' -f1)"
+    assert_eq "refresh acme: foreign file not replaced by symlink" "no" "$([[ -L "$nel/xray-acme" ]] && echo yes || echo no)"
+    # On refusal the out-parameter stays unset: the caller's sd_fail path ignores it.
+    assert_eq "refresh acme: no reload status on refusal" "" "${sdstat_refuse:-}"
+    rm -f "$nel/xray-acme"
+    # Restore the caller environment (MSYS export is slice-local).
+    if [[ -n "$msys_was" ]]; then export MSYS="$msys_was"; else unset MSYS; fi
+
     local inst; inst=$(cat "$ROOT/xray-manager-subscription.sh")
     local setdom; setdom=$(awk '/^  setdomain\)/,/^  subscription\)/' "$ROOT/xray-manager-subscription.sh")
     assert_contains "setdomain refreshes ACME vhost" 'refresh_acme_vhost' "$setdom"
@@ -1915,6 +1938,13 @@ EOF
     local ew_branch; ew_branch=$(printf '%s\n' "$setdom" | awk '/ACME_MODE" == "existing-webroot"/{f=1} /^    elif refresh_acme_vhost/{exit} f{print}')
     assert_contains "setdomain existing-webroot resets touched" 'SD_NGINX_TOUCHED=0' "$ew_branch"
     assert_not_contains "setdomain existing-webroot never calls refresh" 'refresh_acme_vhost' "$ew_branch"
+    # Review 5/P2: sd_link errors are fatal — the tolerant "|| true" is gone.
+    assert_not_contains "setdomain sd_link has no error suppression" 'ln -sfn "$2" "$1" 2>/dev/null || true' "$setdom"
+    assert_contains "setdomain media link failure is fatal" 'sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_SITE" || sd_fail' "$setdom"
+    assert_contains "setdomain mask link failure is fatal" 'sd_link "$SD_MASK_LINK" "$SD_MASK_SITE" || sd_fail' "$setdom"
+    # Review 5/P1: enabled-path state distinguishes absent/symlink/regular file.
+    assert_contains "setdomain snapshots enabled-path states" 'sd_snap_link SD_MEDIA_LINK_STATE' "$setdom"
+    assert_contains "setdomain restores enabled-path states" 'sd_restore_link "$SD_MEDIA_LINK_STATE"' "$setdom"
     local refresh_line cert_line
     refresh_line=$(printf '%s\n' "$setdom" | grep -n 'refresh_acme_vhost' | head -1 | cut -d: -f1)
     cert_line=$(printf '%s\n' "$setdom" | grep -n 'certbot_certonly_run' | head -1 | cut -d: -f1)

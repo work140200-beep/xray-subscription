@@ -2008,6 +2008,13 @@ refresh_acme_vhost() {
         return 0
     }
     local tmp; tmp=$(mktemp) || return 1
+    # A foreign REGULAR file (or directory) at our enabled link path is never
+    # replaced: `ln -sfn` would silently delete it. Refuse safely instead.
+    if [[ -e "$link" && ! -L "$link" ]]; then
+        rm -f "$tmp"
+        core_err "sites-enabled/xray-acme существует и не является symlink — чужой объект не заменяем."
+        return 1
+    fi
     gen_acme_vhost "$domain" "$webroot" "$subs" "${MEDIA_ENABLED:-0}" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
     # Only our own symlink is (re)created; foreign sites are untouched.
@@ -3789,8 +3796,11 @@ case "$cmd" in
     SD_ACME_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-acme"
     SD_ACME_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-acme"
     SD_HAVE_MEDIA=0; SD_HAVE_MASK=0; SD_HAVE_ACME=0; SD_HAVE_CONFIG=0; SD_HAVE_SETTINGS=0; SD_HAVE_ADDRESS=0
-    SD_HAVE_MEDIA_LINK=0; SD_HAVE_MASK_LINK=0; SD_HAVE_ACME_LINK=0
+    # Enabled-path state: 0 absent, 1 symlink (+target), 2 regular file
+    # (+content/attr backup), 3 foreign object (dir etc.) — never touched.
+    SD_MEDIA_LINK_STATE=0; SD_MASK_LINK_STATE=0; SD_ACME_LINK_STATE=0
     SD_MEDIA_TARGET=""; SD_MASK_TARGET=""; SD_ACME_TARGET=""
+    SD_MEDIA_FILE_BACKUP=""; SD_MASK_FILE_BACKUP=""; SD_ACME_FILE_BACKUP=""
     SD_MEDIA_BACKUP=""; SD_MASK_BACKUP=""; SD_ACME_BACKUP=""
     SD_CONFIG_BACKUP=""; SD_ADDRESS_BACKUP=""
     SD_HAVE_CERT=0; SD_HAVE_KEY=0; SD_HAVE_SETTINGS=0
@@ -3800,20 +3810,39 @@ case "$cmd" in
     # file we created (case B): Nginx is then still running a deleted vhost.
     SD_NGINX_TOUCHED=0
 
+    # Snapshot one enabled path into STATE/TARGET/FILE_BACKUP variables.
+    sd_snap_link() { # state_var target_var backup_var path
+        local svar="$1" tvar="$2" bvar="$3" p="$4" b
+        if [[ -L "$p" ]]; then
+            printf -v "$svar" '1'
+            printf -v "$tvar" '%s' "$(readlink "$p")"
+        elif [[ -f "$p" ]]; then
+            b=$(mktemp) || return 1
+            cp -a "$p" "$b" || { rm -f "$b"; return 1; }
+            printf -v "$svar" '2'
+            printf -v "$bvar" '%s' "$b"
+        elif [[ -e "$p" ]]; then
+            printf -v "$svar" '3' # directory/other foreign object: never touch
+        else
+            printf -v "$svar" '0'
+        fi
+        return 0
+    }
+    sd_snap_link SD_MEDIA_LINK_STATE SD_MEDIA_TARGET SD_MEDIA_FILE_BACKUP "$SD_MEDIA_LINK" || die "Не удалось зафиксировать исходное состояние symlink медиапортала."
+    sd_snap_link SD_MASK_LINK_STATE SD_MASK_TARGET SD_MASK_FILE_BACKUP "$SD_MASK_LINK" || die "Не удалось зафиксировать исходное состояние symlink fallback."
+    sd_snap_link SD_ACME_LINK_STATE SD_ACME_TARGET SD_ACME_FILE_BACKUP "$SD_ACME_LINK" || die "Не удалось зафиксировать исходное состояние ACME symlink."
+
     if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp) || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
     if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp) || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
     if [[ -f "$SD_ACME_SITE" ]]; then SD_HAVE_ACME=1; SD_ACME_BACKUP=$(mktemp) || die "Не удалось создать бэкап ACME vhost."; cp -a "$SD_ACME_SITE" "$SD_ACME_BACKUP" || die "Не удалось сохранить ACME vhost."; fi
-    [[ -L "$SD_MEDIA_LINK" ]] && { SD_HAVE_MEDIA_LINK=1; SD_MEDIA_TARGET=$(readlink "$SD_MEDIA_LINK"); }
-    [[ -L "$SD_MASK_LINK" ]] && { SD_HAVE_MASK_LINK=1; SD_MASK_TARGET=$(readlink "$SD_MASK_LINK"); }
-    [[ -L "$SD_ACME_LINK" ]] && { SD_HAVE_ACME_LINK=1; SD_ACME_TARGET=$(readlink "$SD_ACME_LINK"); }
     if [[ -f "$CONFIG_FILE" ]]; then SD_HAVE_CONFIG=1; SD_CONFIG_BACKUP=$(mktemp) || die "Не удалось создать бэкап конфигурации Xray."; cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || die "Не удалось сохранить конфигурацию Xray."; fi
     if [[ -f "$ROOT_DIR/tls/fullchain.pem" ]]; then SD_HAVE_CERT=1; SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."; cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."; fi
     if [[ -f "$ROOT_DIR/tls/privkey.pem" ]]; then SD_HAVE_KEY=1; SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."; cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."; fi
     if [[ -f "$SETTINGS_FILE" ]]; then SD_HAVE_SETTINGS=1; SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."; cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."; fi
     if [[ -f "$ROOT_DIR/server-address" ]]; then SD_HAVE_ADDRESS=1; SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
 
-    sd_link() { # path target — create symlink, tolerate an existing one
-        ln -sfn "$2" "$1" 2>/dev/null || true
+    sd_link() { # path target — create/replace our own symlink; errors are fatal
+        ln -sfn "$2" "$1" 2>/dev/null
     }
     sd_restore() {
         local had_cert="$SD_HAVE_CERT" had_key="$SD_HAVE_KEY" rc=0
@@ -3841,23 +3870,27 @@ case "$cmd" in
         [[ "$SD_HAVE_CONFIG" == 1 ]] || rm -f "$CONFIG_FILE" 2>/dev/null || rc=1
         [[ "$SD_HAVE_CERT" == 1 ]] || rm -f "$ROOT_DIR/tls/fullchain.pem" 2>/dev/null || rc=1
         [[ "$SD_HAVE_KEY" == 1 ]] || rm -f "$ROOT_DIR/tls/privkey.pem" 2>/dev/null || rc=1
-        # Symlinks: restore the original target when one existed, remove the
-        # created link otherwise. A failing ln/rm is a partial-rollback signal.
-        if [[ "$SD_HAVE_MEDIA_LINK" == 1 ]]; then
-            ln -sfn "$SD_MEDIA_TARGET" "$SD_MEDIA_LINK" 2>/dev/null || rc=1
-        else
-            rm -f "$SD_MEDIA_LINK" 2>/dev/null || rc=1
-        fi
-        if [[ "$SD_HAVE_MASK_LINK" == 1 ]]; then
-            ln -sfn "$SD_MASK_TARGET" "$SD_MASK_LINK" 2>/dev/null || rc=1
-        else
-            rm -f "$SD_MASK_LINK" 2>/dev/null || rc=1
-        fi
-        if [[ "$SD_HAVE_ACME_LINK" == 1 ]]; then
-            ln -sfn "$SD_ACME_TARGET" "$SD_ACME_LINK" 2>/dev/null || rc=1
-        else
-            rm -f "$SD_ACME_LINK" 2>/dev/null || rc=1
-        fi
+        # Enabled paths: restore exactly what was there before. A symlink gets
+        # its original target, a regular file its content/attributes back, an
+        # absent path loses anything the transaction created, and a foreign
+        # object (directory etc.) is never removed or replaced. A failing
+        # cp/rm/ln is a partial-rollback signal.
+        sd_restore_link() { # state target file_backup path
+            local st="$1" tgt="$2" bak="$3" p="$4"
+            # A directory appearing at the path mid-transaction is foreign:
+            # ln/cp must not descend into it.
+            if [[ -d "$p" && ! -L "$p" && "$st" != 3 ]]; then return 1; fi
+            case "$st" in
+                1) [[ -n "$tgt" ]] || return 1; ln -sfn "$tgt" "$p" 2>/dev/null ;;
+                2) [[ -n "$bak" && -f "$bak" ]] || return 1; cp -a "$bak" "$p" 2>/dev/null ;;
+                3) return 0 ;;
+                0) rm -f "$p" 2>/dev/null ;;
+                *) return 1 ;;
+            esac
+        }
+        sd_restore_link "$SD_MEDIA_LINK_STATE" "$SD_MEDIA_TARGET" "$SD_MEDIA_FILE_BACKUP" "$SD_MEDIA_LINK" || rc=1
+        sd_restore_link "$SD_MASK_LINK_STATE" "$SD_MASK_TARGET" "$SD_MASK_FILE_BACKUP" "$SD_MASK_LINK" || rc=1
+        sd_restore_link "$SD_ACME_LINK_STATE" "$SD_ACME_TARGET" "$SD_ACME_FILE_BACKUP" "$SD_ACME_LINK" || rc=1
 
         # ---- 2. Only now bring the ACTIVE configuration back in sync ----------
         # Condition: managed Nginx was really reloaded by this transaction
@@ -3915,11 +3948,15 @@ case "$cmd" in
         SD_PUBLIC=0; [[ "$SEL_TCP" != 1 ]] && SD_PUBLIC=1
         gen_media_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" "$SD_PUBLIC" \
             > "$SD_MEDIA_SITE" || sd_fail "Не удалось обновить vhost медиапортала."
-        [[ "$SD_HAVE_MEDIA_LINK" == 1 ]] && sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_SITE"
+        if [[ "$SD_MEDIA_LINK_STATE" == 1 ]]; then
+            sd_link "$SD_MEDIA_LINK" "$SD_MEDIA_SITE" || sd_fail "Не удалось воссоздать symlink медиапортала."
+        fi
         if [[ "$SECURITY" == reality ]]; then
             gen_mask_vhost "$domain" "$ROOT_DIR/tls/fullchain.pem" "$ROOT_DIR/tls/privkey.pem" 1 \
                 > "$SD_MASK_SITE" || sd_fail "Не удалось обновить REALITY fallback."
-            [[ "$SD_HAVE_MASK_LINK" == 1 ]] && sd_link "$SD_MASK_LINK" "$SD_MASK_SITE"
+            if [[ "$SD_MASK_LINK_STATE" == 1 ]]; then
+                sd_link "$SD_MASK_LINK" "$SD_MASK_SITE" || sd_fail "Не удалось воссоздать symlink fallback."
+            fi
         fi
     fi
 

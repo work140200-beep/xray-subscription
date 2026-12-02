@@ -1681,6 +1681,13 @@ refresh_acme_vhost() {
         return 0
     }
     local tmp; tmp=$(mktemp) || return 1
+    # A foreign REGULAR file (or directory) at our enabled link path is never
+    # replaced: `ln -sfn` would silently delete it. Refuse safely instead.
+    if [[ -e "$link" && ! -L "$link" ]]; then
+        rm -f "$tmp"
+        core_err "sites-enabled/xray-acme существует и не является symlink — чужой объект не заменяем."
+        return 1
+    fi
     gen_acme_vhost "$domain" "$webroot" "$subs" "${MEDIA_ENABLED:-0}" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$site" || { rm -f "$tmp"; return 1; }
     # Only our own symlink is (re)created; foreign sites are untouched.

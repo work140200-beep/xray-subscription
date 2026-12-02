@@ -1269,35 +1269,193 @@ assert_contains "rollback F: nginx rollback not skipped after file failure" 'rel
 assert_contains "rollback F: failed vhost not silently restored" 'new.example.com' "$(cat "$SD_AVAIL/xray-acme")"
 rm -f "$SD_STUB/cp"
 
-# --- Review 4, Case E: nginx ABSENT -> success but SD_NGINX_TOUCHED must stay
+# --- Review 5, Case E: nginx ABSENT -> success but SD_NGINX_TOUCHED must stay
 #     0, so the rollback performs NO reload and reports no partial rollback. ---
-SD_E_STUB="$SCRATCH/ngxless-stub"; mkdir -p "$SD_E_STUB"
+# Isolation: PATH is built WITHOUT the host PATH (and without /usr/sbin, where
+# a Linux nginx lives), so `command -v nginx` must fail even on a VPS with a
+# real running Nginx. The only systemctl reachable is a RECORDING stub that
+# logs every call — a real reload attempt is detected, never executed.
+SD_E_STUB="$SCRATCH/ngxless-stub"; SD_E_LOG="$SCRATCH/ngxless-systemctl.log"
+mkdir -p "$SD_E_STUB"
 cat > "$SD_E_STUB/certbot" <<'EOF2'
 #!/bin/bash
 [ "${SD_CERTBOT_FAIL:-0}" = 1 ] && exit 1
 exit 0
 EOF2
+cat > "$SD_E_STUB/systemctl" <<EOF2
+#!/bin/bash
+# Recording stub: every invocation is logged, nothing is executed for real.
+printf '%s\n' "\$*" >> "$SD_E_LOG"
+exit 0
+EOF2
 cp "$SD_STUB/fake-python" "$SD_E_STUB/fake-python"
 chmod +x "$SD_E_STUB"/*
+# Utilities only (coreutils + python toolchain); no /usr/sbin, no host PATH.
+SD_E_PATH="$(shell_path "$SD_E_STUB"):/usr/bin:/bin"
 sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
 printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
 printf 'vpn.example.com\n' > "$ETC/server-address"
+sd_e_save=$PATH
+PATH=$SD_E_PATH
+SD_E_STUB_SH="$(shell_path "$SD_E_STUB")"
+if command -v nginx >/dev/null 2>&1; then
+    PATH=$sd_e_save
+    bad "case E isolation: nginx reachable in test PATH — run aborted" "$(command -v nginx)"
+elif [[ "$(command -v systemctl)" != "$SD_E_STUB_SH/systemctl" ]]; then
+    PATH=$sd_e_save
+    bad "case E isolation: real systemctl reachable — run aborted" "$(command -v systemctl)"
+else
+    # Prove the recording stub is actually live, then start from a clean log.
+    systemctl is-active nginx >/dev/null 2>&1
+    if grep -q 'is-active nginx' "$SD_E_LOG" 2>/dev/null; then
+        ok "case E isolation: recording systemctl stub is live"
+    else
+        bad "case E isolation: recording systemctl stub not effective" "no log entry"
+    fi
+    : > "$SD_E_LOG"; : > "$SD_LOG"
+    export SD_CERTBOT_FAIL=1
+    sd_e_out=$(printf 'new.example.com\n' | \
+      USERS_FILE="$USERS_FILE" SETTINGS_FILE="$SETTINGS_FILE" CONFIG_FILE="$CONFIG_FILE" \
+      XRAY_ETC="$ETC" ROOT_DIR="$ETC" PY_BIN="$SD_E_STUB/fake-python" \
+      NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
+      ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
+      MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
+      bash "$BIN/xrayctl" setdomain 2>&1); sd_e_rc=$?
+    unset SD_CERTBOT_FAIL
+    PATH=$sd_e_save
+    assert_false "rollback E: failure returned" "$sd_e_rc"
+    assert_contains "rollback E: cert error explained" 'Не удалось перевыпустить сертификат' "$sd_e_out"
+    assert_not_contains "rollback E: no partial rollback (nothing to reload)" 'partial rollback' "$sd_e_out"
+    assert_eq "rollback E: no systemctl call at all" "0" "$(wc -l < "$SD_E_LOG" 2>/dev/null || echo ERR)"
+    assert_not_contains "rollback E: nginx never reloaded" 'reload nginx' "$(cat "$SD_E_LOG")"
+    assert_contains "rollback E: cert still restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+    assert_contains "rollback E: key still restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+fi
+
+# --- Review 5, Case G: a FOREIGN REGULAR FILE at sites-enabled/xray-acme.
+#     refresh_acme_vhost() must refuse (no silent symlink replacement), the
+#     rollback must restore the file byte-for-byte and must NOT reload nginx. ---
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+# Foreign regular file at the enabled path (not a symlink).
+rm -f "$SD_ENABLED/xray-acme"; printf 'MY-OWN-ACME-FILE\n' > "$SD_ENABLED/xray-acme"
+g_hash=$(sha256sum "$SD_ENABLED/xray-acme" | cut -d' ' -f1)
 : > "$SD_LOG"; export SD_CERTBOT_FAIL=1
-# No nginx on PATH at all: not $SD_STUB, not the shared $STUB, not the host.
-sd_e_out=$(printf 'new.example.com\n' | PATH="$(shell_path "$SD_E_STUB"):$PATH" \
-  USERS_FILE="$USERS_FILE" SETTINGS_FILE="$SETTINGS_FILE" CONFIG_FILE="$CONFIG_FILE" \
-  XRAY_ETC="$ETC" ROOT_DIR="$ETC" PY_BIN="$SD_E_STUB/fake-python" \
-  NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
-  ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
-  MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
-  bash "$BIN/xrayctl" setdomain 2>&1); sd_e_rc=$?
+sd_g_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_g_rc=$?
 unset SD_CERTBOT_FAIL
-assert_false "rollback E: failure returned" "$sd_e_rc"
-assert_contains "rollback E: cert error explained" 'Не удалось перевыпустить сертификат' "$sd_e_out"
-assert_not_contains "rollback E: no partial rollback (nothing to reload)" 'partial rollback' "$sd_e_out"
-assert_not_contains "rollback E: nginx never reloaded" 'reload nginx' "$(cat "$SD_LOG")"
-assert_contains "rollback E: cert still restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
-assert_contains "rollback E: key still restored" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
+assert_false "rollback G: failure returned" "$sd_g_rc"
+assert_contains "rollback G: ACME vhost error explained" 'Не удалось обновить ACME vhost' "$sd_g_out"
+assert_eq "rollback G: foreign file content preserved" "$g_hash" "$(sha256sum "$SD_ENABLED/xray-acme" | cut -d' ' -f1)"
+assert_eq "rollback G: foreign file still a regular file" "yes" "$([[ -f "$SD_ENABLED/xray-acme" && ! -L "$SD_ENABLED/xray-acme" ]] && echo yes || echo no)"
+assert_contains "rollback G: foreign file content intact" 'MY-OWN-ACME-FILE' "$(cat "$SD_ENABLED/xray-acme")"
+assert_not_contains "rollback G: nginx not reloaded (refresh refused)" 'reload nginx' "$(cat "$SD_LOG")"
+assert_not_contains "rollback G: no partial rollback" 'partial rollback' "$sd_g_out"
+
+# --- Review 5, Case H: foreign regular file at sites-enabled/xray-media-portal;
+#     certbot fails later -> rollback must preserve the file, reload still runs. ---
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+rm -f "$SD_ENABLED/xray-media-portal"; printf 'MY-MEDIA-FILE\n' > "$SD_ENABLED/xray-media-portal"
+rm -f "$SD_ENABLED/xray-mask"   # absent before -> must stay absent after
+gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
+h_hash=$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+sd_h_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_h_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback H: failure returned" "$sd_h_rc"
+assert_contains "rollback H: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_h_out"
+assert_eq "rollback H: media file content preserved" "$h_hash" "$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)"
+assert_contains "rollback H: media file content intact" 'MY-MEDIA-FILE' "$(cat "$SD_ENABLED/xray-media-portal")"
+assert_eq "rollback H: media file still regular" "yes" "$([[ -f "$SD_ENABLED/xray-media-portal" && ! -L "$SD_ENABLED/xray-media-portal" ]] && echo yes || echo no)"
+assert_contains "rollback H: nginx rolled back after restore" 'reload nginx' "$(cat "$SD_LOG")"
+assert_not_contains "rollback H: no partial rollback" 'partial rollback' "$sd_h_out"
+assert_eq "rollback H: absent mask link still absent" "no" "$([[ -e "$SD_ENABLED/xray-mask" || -L "$SD_ENABLED/xray-mask" ]] && echo yes || echo no)"
+
+# --- Review 5, Case I: foreign regular file at sites-enabled/xray-mask. -------
+sed -i 's/^security: .*/security: reality/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+rm -f "$SD_ENABLED/xray-mask"; printf 'MY-MASK-FILE\n' > "$SD_ENABLED/xray-mask"
+gen_mask_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 1 > "$SD_AVAIL/xray-mask" 2>/dev/null || true
+i_hash=$(sha256sum "$SD_ENABLED/xray-mask" | cut -d' ' -f1)
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+sd_i_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_i_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback I: failure returned" "$sd_i_rc"
+assert_contains "rollback I: certbot error explained" 'Не удалось перевыпустить сертификат' "$sd_i_out"
+assert_eq "rollback I: mask file content preserved" "$i_hash" "$(sha256sum "$SD_ENABLED/xray-mask" | cut -d' ' -f1)"
+assert_contains "rollback I: mask file content intact" 'MY-MASK-FILE' "$(cat "$SD_ENABLED/xray-mask")"
+assert_contains "rollback I: nginx rolled back after restore" 'reload nginx' "$(cat "$SD_LOG")"
+assert_not_contains "rollback I: no partial rollback" 'partial rollback' "$sd_i_out"
+
+# --- Review 5, Case J: a DIRECTORY at sites-enabled/xray-acme is a foreign
+#     object: refresh refuses and the rollback never removes or replaces it. ---
+sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+rm -f "$SD_ENABLED/xray-acme"; mkdir -p "$SD_ENABLED/xray-acme"
+: > "$SD_LOG"; export SD_CERTBOT_FAIL=1
+sd_j_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_j_rc=$?
+unset SD_CERTBOT_FAIL
+assert_false "rollback J: failure returned" "$sd_j_rc"
+assert_contains "rollback J: ACME vhost error explained" 'Не удалось обновить ACME vhost' "$sd_j_out"
+assert_eq "rollback J: directory not deleted" "yes" "$([[ -d "$SD_ENABLED/xray-acme" && ! -L "$SD_ENABLED/xray-acme" ]] && echo yes || echo no)"
+assert_not_contains "rollback J: nginx not reloaded" 'reload nginx' "$(cat "$SD_LOG")"
+rm -rf "$SD_ENABLED/xray-acme"
+
+# --- Review 5, Case K1/K2: sd_link failure must abort setdomain (no fake
+#     success), run the full rollback and still bring Nginx back in sync. ---
+real_ln=$(command -v ln)
+make_ln_stub() { # fail_path — one-shot ln wrapper failing on its FIRST call for fail_path
+  cat > "$SD_STUB/ln" <<EOF2
+#!/bin/bash
+last="\${@: -1}"
+if [[ "\$last" == "$1" ]]; then
+  N=\$(cat "$SCRATCH/sd-ln.count" 2>/dev/null || echo 0)
+  N=\$((N + 1)); echo "\$N" > "$SCRATCH/sd-ln.count"
+  if [ "\$N" = 1 ]; then exit 1; fi
+fi
+exec "$real_ln" "\$@"
+EOF2
+  chmod +x "$SD_STUB/ln"
+}
+# K1: media portal symlink creation fails.
+sed -i 's/^security: .*/security: tls/' "$SETTINGS_FILE"
+sed -i 's/^media_portal: .*/media_portal: 1/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
+rm -f "$SD_ENABLED/xray-media-portal"; ln -sfn "$SD_AVAIL/xray-media-portal" "$SD_ENABLED/xray-media-portal"
+rm -f "$SD_ENABLED/xray-mask"
+k1_target=$(readlink "$SD_ENABLED/xray-media-portal")
+echo 0 > "$SCRATCH/sd-ln.count"; make_ln_stub "$SD_ENABLED/xray-media-portal"
+# certbot SUCCEEDS here: the failure must come from sd_link, not from certbot.
+: > "$SD_LOG"; mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"; printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+sd_k1_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_k1_rc=$?
+rm -f "$SD_STUB/ln"
+assert_false "rollback K1: failure returned" "$sd_k1_rc"
+assert_contains "rollback K1: sd_link error explained" 'Не удалось воссоздать symlink медиапортала' "$sd_k1_out"
+assert_not_contains "rollback K1: no false success message" 'Домен обновлён' "$sd_k1_out"
+assert_eq "rollback K1: original symlink target restored" "$k1_target" "$(readlink "$SD_ENABLED/xray-media-portal")"
+assert_contains "rollback K1: nginx rolled back after file restore" 'reload nginx' "$(cat "$SD_LOG")"
+assert_contains "rollback K1: cert restored" 'OLD-CERT' "$(cat "$ETC/tls/fullchain.pem")"
+assert_not_contains "rollback K1: full rollback (no partial)" 'partial rollback' "$sd_k1_out"
+# K2: mask symlink creation fails (reality mode).
+sed -i 's/^security: .*/security: reality/' "$SETTINGS_FILE"
+printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
+rm -f "$SD_ENABLED/xray-mask"; ln -sfn "$SD_AVAIL/xray-mask" "$SD_ENABLED/xray-mask"
+k2_target=$(readlink "$SD_ENABLED/xray-mask")
+echo 0 > "$SCRATCH/sd-ln.count"; make_ln_stub "$SD_ENABLED/xray-mask"
+# certbot SUCCEEDS here: the failure must come from sd_link, not from certbot.
+: > "$SD_LOG"; mkdir -p "$SD_LE/new.example.com"
+printf 'NEW-CERT\n' > "$SD_LE/new.example.com/fullchain.pem"; printf 'NEW-KEY\n' > "$SD_LE/new.example.com/privkey.pem"
+sd_k2_out=$(printf 'new.example.com\n' | run_ctl_sd setdomain); sd_k2_rc=$?
+rm -f "$SD_STUB/ln"
+assert_false "rollback K2: failure returned" "$sd_k2_rc"
+assert_contains "rollback K2: sd_link error explained" 'Не удалось воссоздать symlink fallback' "$sd_k2_out"
+assert_not_contains "rollback K2: no false success message" 'Домен обновлён' "$sd_k2_out"
+assert_eq "rollback K2: original symlink target restored" "$k2_target" "$(readlink "$SD_ENABLED/xray-mask")"
+assert_contains "rollback K2: nginx rolled back after file restore" 'reload nginx' "$(cat "$SD_LOG")"
+assert_not_contains "rollback K2: full rollback (no partial)" 'partial rollback' "$sd_k2_out"
+
 printf '\n========================================\n'
 printf 'INTEGRATION PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [[ -n "$FAILED" ]] && printf 'FAILED:%s\n' "$FAILED"

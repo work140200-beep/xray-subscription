@@ -1955,6 +1955,20 @@ EOF
     assert_true "setdomain conflict check precedes ACME refresh" "$([[ -n "$lc_pos" && -n "$mc_pos" && "$lc_pos" -lt "$mc_pos" ]] && echo 0 || echo 1)" ""
     assert_contains "setdomain conflict check names the path" '$p существует и не является symlink' "$setdom"
     assert_contains "setdomain conflict check is a die (no success output)" 'чужой объект не изменяем, смена домена прервана' "$setdom"
+    # Review 7/P3: every backup lives in ONE private 0700 dir, registered in
+    # TMP_FILES; the dir is removed on success, refusal, failure/rollback.
+    assert_contains "setdomain backups use private dir" 'SD_TMPDIR=$(mktemp -d)' "$setdom"
+    assert_contains "setdomain private dir is 0700" 'chmod 700 "$SD_TMPDIR"' "$setdom"
+    assert_contains "setdomain private dir registered in TMP_FILES" 'TMP_FILES+=("$SD_TMPDIR")' "$setdom"
+    assert_contains "setdomain link backups inside private dir" 'mktemp "$SD_TMPDIR/sd-link.XXXXXX"' "$setdom"
+    assert_contains "setdomain vhost backups inside private dir" 'mktemp "$SD_TMPDIR/sd-media.XXXXXX"' "$setdom"
+    assert_contains "setdomain cert backups inside private dir" 'mktemp "$SD_TMPDIR/sd-cert.XXXXXX"' "$setdom"
+    assert_contains "setdomain settings backups inside private dir" 'mktemp "$SD_TMPDIR/sd-settings.XXXXXX"' "$setdom"
+    local sdcb_n
+    sdcb_n=$(printf '%s\n' "$setdom" | grep -c 'sd_cleanup_backups')
+    assert_true "setdomain cleans backups on success, refusal and failure" "$([[ "$sdcb_n" -ge 3 ]] && echo 0 || echo 1)" ""
+    local cleanup_line; cleanup_line=$(printf '%s\n' "$inst" | grep -m1 '^cleanup() ')
+    assert_contains "global cleanup removes backup directories" 'rm -rf "$f"' "$cleanup_line"
     local refresh_line cert_line
     refresh_line=$(printf '%s\n' "$setdom" | grep -n 'refresh_acme_vhost' | head -1 | cut -d: -f1)
     cert_line=$(printf '%s\n' "$setdom" | grep -n 'certbot_certonly_run' | head -1 | cut -d: -f1)

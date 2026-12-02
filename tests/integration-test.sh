@@ -894,6 +894,12 @@ printf '\n=== setdomain with Media Portal ===\n'
 SD_STUB="$SCRATCH/setdomain-stub"; SD_LOG="$SCRATCH/setdomain-syscall.log"
 SD_AVAIL="$SCRATCH/nginx/sd-available"; SD_ENABLED="$SCRATCH/nginx/sd-enabled"
 SD_LE="$SCRATCH/le-live"; SD_WEB="$SCRATCH/sd-webroot"
+# Review 7 (P3): a DEDICATED TMPDIR for the whole setdomain section. Every
+# scenario snapshots the directory contents before and compares after: the
+# transaction must leave ZERO temp artifacts behind (private backup dir
+# removed on success, refusal, failure/rollback).
+SD_TTMP="$SCRATCH/sd-tmp"; mkdir -p "$SD_TTMP"
+sd_ttmp_count() { find "$SD_TTMP" -mindepth 1 2>/dev/null | wc -l; }
 mkdir -p "$SD_STUB" "$SD_AVAIL" "$SD_ENABLED" "$SD_LE" "$SD_WEB" "$ETC/tls"
 : > "$SD_LOG"
 cat > "$SD_STUB/systemctl" <<EOF2
@@ -973,7 +979,7 @@ run_ctl_sd() {
   CONFIG_FILE="$CONFIG_FILE" XRAY_ETC="$ETC" ROOT_DIR="$ETC" PY_BIN="$SD_STUB/fake-python" \
   NGINX_SITES_AVAILABLE="$SD_AVAIL" NGINX_SITES_ENABLED="$SD_ENABLED" \
   ACME_WEBROOT="$SD_WEB" SUBS_DOMAIN_FILE="$SCRATCH/no-subs" LE_LIVE="$SD_LE" \
-  MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 \
+  MEDIA_PORTAL_DIR="$SCRATCH/media-site" MEDIA_HTTP_PORT=8080 TMPDIR="$SD_TTMP" \
   bash "$BIN/xrayctl" "$@" 2>&1
 }
 
@@ -1035,6 +1041,7 @@ assert_contains "setdomain rollback: old vhost restored" 'vpn.example.com' "$(ca
 assert_contains "setdomain rollback: old domain restored" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
 assert_eq "setdomain: users unchanged" "$users_hash_sd" "$(sha256sum "$USERS_FILE" | cut -d' ' -f1)"
 assert_eq "setdomain: subscriptions unchanged" "$subs_hash_sd" "$(sha256sum "$ETC/subscriptions/"* 2>/dev/null | sha256sum | cut -d' ' -f1)"
+assert_eq "setdomain success: no temp artifacts left (private backup dir removed)" "0" "$(sd_ttmp_count)"
 
 # Rollback on Certbot failure — AFTER refresh_acme_vhost already ran.
 printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
@@ -1061,6 +1068,7 @@ assert_contains "setdomain certbot-fail: portal vhost old domain" 'vpn.example.c
 assert_contains "setdomain certbot-fail: last reload loads old ACME vhost" 'vpn.example.com' "$(sd_last_snap)"
 assert_not_contains "setdomain certbot-fail: last reload not new ACME vhost" 'new.example.com' "$(sd_last_snap)"
 assert_contains "setdomain certbot-fail: last reload uses original symlink" "site=$acme_target_before" "$(sd_last_snap)"
+assert_eq "setdomain certbot-fail: no temp artifacts after full rollback" "0" "$(sd_ttmp_count)"
 
 # Rollback on the SECOND nginx -t: certificates were already installed.
 printf 'sel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\ndomain: vpn.example.com\nemail: admin@example.com\ntcp_port: 443\nxhttp_port: 8443\nacme_mode: own-nginx\nacme_webroot: %s\nmedia_portal: 1\ncert_file: %s/tls/fullchain.pem\nkey_file: %s/tls/privkey.pem\n' \
@@ -1267,6 +1275,9 @@ assert_contains "rollback F: media vhost restored" 'vpn.example.com' "$(cat "$SD
 assert_eq "rollback F: symlink restored to original target" "$acme_link_f" "$(readlink "$SD_ENABLED/xray-acme")"
 assert_contains "rollback F: nginx rollback not skipped after file failure" 'reload nginx' "$(cat "$SD_LOG")"
 assert_contains "rollback F: failed vhost not silently restored" 'new.example.com' "$(cat "$SD_AVAIL/xray-acme")"
+# Backups were readable during every restore attempt (all other restores
+# succeeded above) and are removed only AFTER the rollback finished.
+assert_eq "rollback F: no temp artifacts after failed-file rollback" "0" "$(sd_ttmp_count)"
 rm -f "$SD_STUB/cp"
 
 # --- Review 5, Case E: nginx ABSENT -> success but SD_NGINX_TOUCHED must stay
@@ -1359,6 +1370,10 @@ sed -i 's/^media_portal: .*/media_portal: 0/' "$SETTINGS_FILE"
 printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"
 ln -sfn "$SD_AVAIL/xray-acme" "$SD_ENABLED/xray-acme"
 rm -f "$SD_ENABLED/xray-media-portal"; printf 'MY-MEDIA-FILE\n' > "$SD_ENABLED/xray-media-portal"
+# State-2 backup must preserve the SOURCE attributes inside the private
+# 0700 dir; the rollback restores the original mode, not the dir's mode.
+chmod 600 "$SD_ENABLED/xray-media-portal" 2>/dev/null || true
+h_mode=$(stat -c %a "$SD_ENABLED/xray-media-portal" 2>/dev/null || printf '?')
 rm -f "$SD_ENABLED/xray-mask"   # absent before -> must stay absent after
 gen_media_vhost vpn.example.com "$ETC/tls/fullchain.pem" "$ETC/tls/privkey.pem" 0 > "$SD_AVAIL/xray-media-portal" 2>/dev/null || true
 h_hash=$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)
@@ -1370,6 +1385,7 @@ assert_contains "rollback H: certbot error explained" 'Не удалось пе�
 assert_eq "rollback H: media file content preserved" "$h_hash" "$(sha256sum "$SD_ENABLED/xray-media-portal" | cut -d' ' -f1)"
 assert_contains "rollback H: media file content intact" 'MY-MEDIA-FILE' "$(cat "$SD_ENABLED/xray-media-portal")"
 assert_eq "rollback H: media file still regular" "yes" "$([[ -f "$SD_ENABLED/xray-media-portal" && ! -L "$SD_ENABLED/xray-media-portal" ]] && echo yes || echo no)"
+assert_eq "rollback H: original file mode restored" "$h_mode" "$(stat -c %a "$SD_ENABLED/xray-media-portal" 2>/dev/null || printf 'ERR')"
 assert_contains "rollback H: nginx rolled back after restore" 'reload nginx' "$(cat "$SD_LOG")"
 assert_not_contains "rollback H: no partial rollback" 'partial rollback' "$sd_h_out"
 assert_eq "rollback H: absent mask link still absent" "no" "$([[ -e "$SD_ENABLED/xray-mask" || -L "$SD_ENABLED/xray-mask" ]] && echo yes || echo no)"
@@ -1482,6 +1498,7 @@ sd_refuse_case() { # label path_fragment — shared assertions for the four refu
   assert_contains "refusal $label: key unchanged" 'OLD-KEY' "$(cat "$ETC/tls/privkey.pem")"
   assert_contains "refusal $label: settings domain unchanged" 'domain: vpn.example.com' "$(cat "$SETTINGS_FILE")"
   assert_contains "refusal $label: server address unchanged" 'vpn.example.com' "$(cat "$ETC/server-address")"
+  assert_eq "refusal $label: no temp artifacts left" "0" "$(sd_ttmp_count)"
 }
 sd_refuse_prep() { # common setup for refusal scenarios
   printf 'OLD-CERT\n' > "$ETC/tls/fullchain.pem"; printf 'OLD-KEY\n' > "$ETC/tls/privkey.pem"

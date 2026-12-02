@@ -36,7 +36,7 @@ die() {
     exit 1
 }
 note() { printf '%s\n' "$1"; }
-cleanup() { local f; for f in "${TMP_FILES[@]:-}"; do [[ -n "$f" ]] && rm -f "$f"; done; }
+cleanup() { local f; for f in "${TMP_FILES[@]:-}"; do [[ -n "$f" ]] && rm -rf "$f"; done; }
 trap cleanup EXIT
 
 # ═══ v8: главное меню — точка входа ═══════════════════════════════════════════
@@ -3625,6 +3625,14 @@ load_settings_from_file
 die() { printf 'Ошибка: %s\n' "$1" >&2; exit 1; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+# Temp files/directories of long-running commands (e.g. the setdomain
+# transaction) are registered here and removed on exit. rm -rf is safe for
+# both files and private backup directories; entries are never removed
+# before the command finished reading them (the trap fires at exit).
+TMP_FILES=()
+cleanup() { local f; for f in "${TMP_FILES[@]:-}"; do [[ -n "$f" ]] && rm -rf "$f"; done; }
+trap cleanup EXIT
+
 restart_xray() {
     if [[ "$SEL_TCP" == 0 && "$SEL_XHTTP" == 0 ]]; then return 0; fi
     [[ -f "$CONFIG_FILE" ]] || return 0
@@ -3810,6 +3818,23 @@ case "$cmd" in
     # file we created (case B): Nginx is then still running a deleted vhost.
     SD_NGINX_TOUCHED=0
 
+    # P3: every transaction backup lives in ONE PRIVATE directory (0700).
+    # mktemp(1) creates files with mode 0600, but `cp -a` re-applies the SOURCE
+    # mode, so copies of user configs could become group/world-readable in a
+    # shared temp directory. Inside a 0700 directory they stay unreachable for
+    # other local users, while `cp -a` still preserves the original attributes
+    # for the rollback. The whole directory is removed when the command ends —
+    # success (explicit call), refusal, failure/rollback (sd_fail) or process
+    # exit (cleanup trap) — never before sd_restore() has finished reading it.
+    SD_TMPDIR=""
+    sd_cleanup_backups() { # idempotent removal of the private backup directory
+        if [[ -n "${SD_TMPDIR:-}" && -d "$SD_TMPDIR" ]]; then rm -rf "$SD_TMPDIR"; fi
+        SD_TMPDIR=""
+    }
+    SD_TMPDIR=$(mktemp -d) || die "Не удалось создать защищённый каталог для резервных копий."
+    chmod 700 "$SD_TMPDIR" || { rm -rf "$SD_TMPDIR"; die "Не удалось защитить каталог резервных копий (0700)."; }
+    TMP_FILES+=("$SD_TMPDIR")
+
     # Snapshot one enabled path into STATE/TARGET/FILE_BACKUP variables.
     sd_snap_link() { # state_var target_var backup_var path
         local svar="$1" tvar="$2" bvar="$3" p="$4" b
@@ -3817,7 +3842,7 @@ case "$cmd" in
             printf -v "$svar" '1'
             printf -v "$tvar" '%s' "$(readlink "$p")"
         elif [[ -f "$p" ]]; then
-            b=$(mktemp) || return 1
+            b=$(mktemp "$SD_TMPDIR/sd-link.XXXXXX") || return 1
             cp -a "$p" "$b" || { rm -f "$b"; return 1; }
             printf -v "$svar" '2'
             printf -v "$bvar" '%s' "$b"
@@ -3849,14 +3874,14 @@ case "$cmd" in
         fi
     fi
 
-    if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp) || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
-    if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp) || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
-    if [[ -f "$SD_ACME_SITE" ]]; then SD_HAVE_ACME=1; SD_ACME_BACKUP=$(mktemp) || die "Не удалось создать бэкап ACME vhost."; cp -a "$SD_ACME_SITE" "$SD_ACME_BACKUP" || die "Не удалось сохранить ACME vhost."; fi
-    if [[ -f "$CONFIG_FILE" ]]; then SD_HAVE_CONFIG=1; SD_CONFIG_BACKUP=$(mktemp) || die "Не удалось создать бэкап конфигурации Xray."; cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || die "Не удалось сохранить конфигурацию Xray."; fi
-    if [[ -f "$ROOT_DIR/tls/fullchain.pem" ]]; then SD_HAVE_CERT=1; SD_CERT_BACKUP=$(mktemp) || die "Не удалось создать бэкап сертификата."; cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."; fi
-    if [[ -f "$ROOT_DIR/tls/privkey.pem" ]]; then SD_HAVE_KEY=1; SD_KEY_BACKUP=$(mktemp) || die "Не удалось создать бэкап ключа."; cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."; fi
-    if [[ -f "$SETTINGS_FILE" ]]; then SD_HAVE_SETTINGS=1; SD_SETTINGS_BACKUP=$(mktemp) || die "Не удалось создать бэкап настроек."; cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."; fi
-    if [[ -f "$ROOT_DIR/server-address" ]]; then SD_HAVE_ADDRESS=1; SD_ADDRESS_BACKUP=$(mktemp) || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
+    if [[ -f "$SD_MEDIA_SITE" ]]; then SD_HAVE_MEDIA=1; SD_MEDIA_BACKUP=$(mktemp "$SD_TMPDIR/sd-media.XXXXXX") || die "Не удалось создать бэкап vhost медиапортала."; cp -a "$SD_MEDIA_SITE" "$SD_MEDIA_BACKUP" || die "Не удалось сохранить vhost медиапортала."; fi
+    if [[ -f "$SD_MASK_SITE" ]]; then SD_HAVE_MASK=1; SD_MASK_BACKUP=$(mktemp "$SD_TMPDIR/sd-mask.XXXXXX") || die "Не удалось создать бэкап REALITY fallback."; cp -a "$SD_MASK_SITE" "$SD_MASK_BACKUP" || die "Не удалось сохранить REALITY fallback."; fi
+    if [[ -f "$SD_ACME_SITE" ]]; then SD_HAVE_ACME=1; SD_ACME_BACKUP=$(mktemp "$SD_TMPDIR/sd-acme.XXXXXX") || die "Не удалось создать бэкап ACME vhost."; cp -a "$SD_ACME_SITE" "$SD_ACME_BACKUP" || die "Не удалось сохранить ACME vhost."; fi
+    if [[ -f "$CONFIG_FILE" ]]; then SD_HAVE_CONFIG=1; SD_CONFIG_BACKUP=$(mktemp "$SD_TMPDIR/sd-config.XXXXXX") || die "Не удалось создать бэкап конфигурации Xray."; cp -a "$CONFIG_FILE" "$SD_CONFIG_BACKUP" || die "Не удалось сохранить конфигурацию Xray."; fi
+    if [[ -f "$ROOT_DIR/tls/fullchain.pem" ]]; then SD_HAVE_CERT=1; SD_CERT_BACKUP=$(mktemp "$SD_TMPDIR/sd-cert.XXXXXX") || die "Не удалось создать бэкап сертификата."; cp -a "$ROOT_DIR/tls/fullchain.pem" "$SD_CERT_BACKUP" || die "Не удалось сохранить сертификат."; fi
+    if [[ -f "$ROOT_DIR/tls/privkey.pem" ]]; then SD_HAVE_KEY=1; SD_KEY_BACKUP=$(mktemp "$SD_TMPDIR/sd-key.XXXXXX") || die "Не удалось создать бэкап ключа."; cp -a "$ROOT_DIR/tls/privkey.pem" "$SD_KEY_BACKUP" || die "Не удалось сохранить ключ."; fi
+    if [[ -f "$SETTINGS_FILE" ]]; then SD_HAVE_SETTINGS=1; SD_SETTINGS_BACKUP=$(mktemp "$SD_TMPDIR/sd-settings.XXXXXX") || die "Не удалось создать бэкап настроек."; cp -a "$SETTINGS_FILE" "$SD_SETTINGS_BACKUP" || die "Не удалось сохранить настройки."; fi
+    if [[ -f "$ROOT_DIR/server-address" ]]; then SD_HAVE_ADDRESS=1; SD_ADDRESS_BACKUP=$(mktemp "$SD_TMPDIR/sd-address.XXXXXX") || die "Не удалось создать бэкап адреса."; cp -a "$ROOT_DIR/server-address" "$SD_ADDRESS_BACKUP" || die "Не удалось сохранить адрес."; fi
 
     sd_link() { # path target — create/replace our own symlink; errors are fatal
         ln -sfn "$2" "$1" 2>/dev/null
@@ -3927,7 +3952,7 @@ case "$cmd" in
         fi
         return "$rc"
     }
-    sd_fail() { local msg="$1"; if ! sd_restore; then die "$msg (partial rollback: check vhosts and Nginx)"; fi; die "$msg"; }
+    sd_fail() { local msg="$1"; if ! sd_restore; then sd_cleanup_backups; die "$msg (partial rollback: check vhosts and Nginx)"; fi; sd_cleanup_backups; die "$msg"; }
 
     # P1-3: ACME vhost must accept HTTP-01 for the NEW domain BEFORE certbot.
     # MEDIA_ENABLED is restored by load_settings_from_file, so the HTTP ->
@@ -3950,8 +3975,12 @@ case "$cmd" in
         || sd_fail "Не удалось перевыпустить сертификат."
 
     # 2. Prepare new certificate/key in temp files, 3. install them atomically.
-    SD_NEW_CERT=$(mktemp "$ROOT_DIR/tls/.fullchain.XXXXXX") || sd_fail "Не удалось подготовить сертификат."
-    SD_NEW_KEY=$(mktemp "$ROOT_DIR/tls/.privkey.XXXXXX") || sd_fail "Не удалось подготовить ключ."
+    # Registered in TMP_FILES: a failure between mktemp and mv must not leave
+    # temp files in $ROOT_DIR/tls (mv removes them from TMP_FILES scope).
+    SD_NEW_CERT=$(mktemp "$SD_TMPDIR/sd-newcert.XXXXXX") || sd_fail "Не удалось подготовить сертификат."
+    TMP_FILES+=("$SD_NEW_CERT")
+    SD_NEW_KEY=$(mktemp "$SD_TMPDIR/sd-newkey.XXXXXX") || sd_fail "Не удалось подготовить ключ."
+    TMP_FILES+=("$SD_NEW_KEY")
     cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/fullchain.pem" "$SD_NEW_CERT" || sd_fail "Новый сертификат не найден."
     cp "${LE_LIVE:-/etc/letsencrypt/live}/$domain/privkey.pem" "$SD_NEW_KEY" || sd_fail "Новый ключ не найден."
     chmod 644 "$SD_NEW_CERT"; chmod 640 "$SD_NEW_KEY"
@@ -3993,7 +4022,11 @@ case "$cmd" in
         systemctl reload nginx >/dev/null 2>&1 || sd_fail "Не удалось перезагрузить nginx после смены домена."
         systemctl is-active --quiet nginx || sd_fail "nginx не активен после смены домена."
     fi
-    restart_xray; restart_hy2; refresh_subs; printf 'Домен обновлён: %s\n' "$domain" ;;
+    restart_xray; restart_hy2; refresh_subs
+    # Success: the transaction is over, remove the private backup directory
+    # (die paths clean up via sd_fail / the EXIT trap).
+    sd_cleanup_backups
+    printf 'Домен обновлён: %s\n' "$domain" ;;
 
   subscription)
     # Keep the managed vhost's Hiddify profile title up to date; never touch

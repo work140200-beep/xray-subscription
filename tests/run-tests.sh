@@ -2773,6 +2773,9 @@ slice_media_guard() {
     # MSYS: without nativestrict ln -sfn silently COPIES and every -L/readlink
     # assertion below (and the product's symlink ownership checks) is moot.
     local msys_was="${MSYS:-}"
+    # The slice's stub dir (incl. a `cp` stub) must not leak into PATH after
+    # the slice ends — a stale entry breaks later commands.
+    local path_was="$PATH"
     export MSYS=winsymlinks:nativestrict
     mkdir -p "$stub" "$d/avail" "$d/enabled" "$d/live/vpn.example.com"
     : > "$log"
@@ -2798,6 +2801,29 @@ printf 'xray %s\n' "\$*" >> "$log"
 exit 0
 EOF2
     chmod +x "$stub"/*
+    # Controllable port listing (media_port_listening prefers ss).
+    cat > "$stub/ss" <<EOF2
+#!/bin/bash
+[ "\$1" = "-H" ] || exit 0
+cat "$stub/ssports" 2>/dev/null
+exit 0
+EOF2
+    # Snapshot failure injection: a cp INTO the transaction dir fails only
+    # while MEDIA_SNAP_FAIL=1 is exported (deterministic, single test).
+    local real_cp; real_cp=$(command -v cp)
+    cat > "$stub/cp" <<EOF2
+#!/bin/bash
+for a in "\$@"; do
+    case "\$a" in
+        *media-tx*)
+            [ "\${MEDIA_SNAP_FAIL:-0}" = 1 ] && exit 1
+            ;;
+    esac
+done
+exec "$real_cp" "\$@"
+EOF2
+    chmod +x "$stub"/*
+    : > "$stub/ssports"
     printf 'active\n' > "$stub/nginx.state"
     local sp; sp=$(shell_path "$stub")
     export PATH="$sp:$PATH" CONFIG_FILE="$cfg" USERS_FILE="$users" SETTINGS_FILE="$settings" \
@@ -2974,11 +3000,142 @@ EOF2
     assert_false "guard: busy 8444 refuses" "$rc"
     assert_contains "guard: 8444 named" '8444' "$out"
 
-    rm -f "$d"/*.copy "$d/other-vhost"
+    # 14. Ownership by CONTENT, not by name: a user file coincidentally named
+#     index.html is foreign for enable AND preserved by disable.
+reset_guard
+write_media_portal_files "$MEDIA_PORTAL_DIR" >/dev/null 2>&1
+printf '<html>MY OWN HOMEPAGE, NOT the portal</html>\n' > "$MEDIA_PORTAL_DIR/index.html"
+user_index=$(cat "$MEDIA_PORTAL_DIR/index.html")
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_false "guard: user-named index.html refuses enable" "$rc"
+assert_contains "guard: foreign content named" 'index.html' "$out"
+assert_eq "guard: user index.html byte-identical after refusal" "$user_index" "$(cat "$MEDIA_PORTAL_DIR/index.html")"
+SECURITY=tls mediaportal_enable >/dev/null 2>&1 || true
+rm -f "$MEDIA_PORTAL_DIR/index.html"
+printf '%s\n' "$user_index" > "$MEDIA_PORTAL_DIR/index.html"
+out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
+assert_eq "guard: disable keeps user file (rc)" "0" "$rc"
+assert_eq "guard: user index.html preserved by disable" "$user_index" "$(cat "$MEDIA_PORTAL_DIR/index.html")"
+rm -f "$MEDIA_PORTAL_DIR/index.html"
+
+# 15. MEDIA_PORTAL_DIR as a symlink refuses (unknown target).
+reset_guard
+mkdir -p "$d/portal-real"; printf 'index.html\n' > "$d/portal-real/index.html"
+rm -rf "$MEDIA_PORTAL_DIR"
+ln -s "$d/portal-real" "$MEDIA_PORTAL_DIR"
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_false "guard: symlinked portal dir refuses" "$rc"
+assert_contains "guard: symlinked portal dir named" "$MEDIA_PORTAL_DIR" "$out"
+assert_eq "guard: symlink dir target untouched" "index.html" "$(cat "$d/portal-real/index.html")"
+rm -f "$MEDIA_PORTAL_DIR"
+
+# 16. Foreign file nested in assets/: disable preserves it, no rollback error.
+reset_guard
+SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for nested-foreign" "rc=$?"
+printf 'MY-MOVIE\n' > "$MEDIA_PORTAL_DIR/assets/personal.mkv"
+mkdir -p "$MEDIA_PORTAL_DIR/assets/mine"
+out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
+assert_eq "guard: disable rc with nested foreign" "0" "$rc"
+assert_eq "guard: nested foreign file kept" "MY-MOVIE" "$(cat "$MEDIA_PORTAL_DIR/assets/personal.mkv" 2>/dev/null)"
+[[ -d "$MEDIA_PORTAL_DIR/assets/mine" ]] && ok "guard: nested foreign dir kept" || bad "guard: nested foreign dir kept" "removed"
+[[ -f "$MEDIA_PORTAL_DIR/index.html" ]] && bad "guard: owned files removed with nested foreign" "index.html kept" \
+    || ok "guard: owned files removed with nested foreign"
+
+# 17. Mandatory snapshot: cp into the transaction dir fails → abort BEFORE
+#     any mutation, tx removed, everything untouched.
+reset_guard
+SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable before snapshot-failure" "rc=$?"
+prior_cfg=$(cat "$cfg"); prior_setting=$(settings_get media_portal)
+prior_index=$(cat "$MEDIA_PORTAL_DIR/index.html" 2>/dev/null || echo absent)
+prior_link=$(readlink "$d/enabled/xray-media-portal" 2>/dev/null || echo absent)
+export MEDIA_SNAP_FAIL=1
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_false "guard: snapshot failure refuses" "$rc"
+assert_contains "guard: snapshot failure reported" 'резервную копию' "$out"
+unset MEDIA_SNAP_FAIL
+assert_eq "guard: config untouched after snapshot failure" "$prior_cfg" "$(cat "$cfg")"
+assert_eq "guard: settings untouched after snapshot failure" "$prior_setting" "$(settings_get media_portal)"
+assert_eq "guard: portal dir untouched after snapshot failure" "$prior_index" "$(cat "$MEDIA_PORTAL_DIR/index.html" 2>/dev/null || echo absent)"
+assert_eq "guard: symlink untouched after snapshot failure" "$prior_link" "$(readlink "$d/enabled/xray-media-portal" 2>/dev/null || echo absent)"
+assert_eq "guard: no media-tx leftovers after snapshot failure" "0" \
+    "$(find "$TMPDIR" -maxdepth 1 -name 'media-tx.*' 2>/dev/null | wc -l | tr -d ' ')"
+
+# 18. Xray config attributes (owner/group/mode) survive the patch.
+reset_guard
+printf '{"inbounds":[{"protocol":"vless","streamSettings":{"network":"tcp","security":"tls"},"tag":"vless-tcp","settings":{"clients":[]}}]}\n' > "$cfg"
+chmod 640 "$cfg"
+local u g; u=$(id -u); g=$(id -g); chown "$u:$g" "$cfg" 2>/dev/null || true
+MEDIA_HTTP_PORT=8080 media_patch_xray_config 1 >/dev/null 2>&1
+assert_eq "guard: config owner preserved" "$u" "$(stat -c '%u' "$cfg")"
+assert_eq "guard: config group preserved" "$g" "$(stat -c '%g' "$cfg")"
+assert_contains "guard: fallback applied with attrs" 'fallbacks' "$(cat "$cfg")"
+MEDIA_HTTP_PORT=8080 media_patch_xray_config 0 >/dev/null 2>&1
+assert_eq "guard: owner preserved after disable" "$u" "$(stat -c '%u' "$cfg")"
+assert_eq "guard: group preserved after disable" "$g" "$(stat -c '%g' "$cfg")"
+# Mode is a real POSIX attribute only outside the MSYS/NTFS emulation, where
+# chmod is not representable (verified: stat reports 644 for a 640 request).
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        ok "guard: config mode preserved [deferred: $(uname -s) cannot represent 0640]"
+        ok "guard: mode preserved after disable [deferred]" ;;
+    *)
+        assert_eq "guard: config mode preserved" "640" "$(stat -c '%a' "$cfg")"
+        assert_eq "guard: mode preserved after disable" "640" "$(stat -c '%a' "$cfg")" ;;
+esac
+if id xray >/dev/null 2>&1; then
+    local reader
+    reader=$(command -v runuser >/dev/null 2>&1 && echo runuser || echo none)
+    if [[ "$reader" == runuser ]]; then
+        assert_true "guard: xray user can read patched config" \
+            "$(runuser -u xray -- cat "$cfg" >/dev/null 2>&1; echo $?)"
+        [[ "$(id -un)" == root ]] && chown root:xray "$cfg" 2>/dev/null || true
+        if [[ "$(id -un)" == root ]]; then
+            assert_eq "guard: root:xray mode" "640" "$(stat -c '%a' "$cfg")"
+            assert_true "guard: xray reads root:xray config" \
+                "$(runuser -u xray -- cat "$cfg" >/dev/null 2>&1; echo $?)"
+        fi
+    else
+        ok "guard: xray read check skipped (no runuser)"
+    fi
+else
+    ok "guard: xray user read check [deferred: no xray user in this environment]"
+fi
+
+# 19. Port 8444 via stub ss: required only with REALITY.
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
+reset_guard
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+assert_false "guard: REALITY refuses busy 8444" "$rc"
+assert_contains "guard: 8444 conflict named" '8444' "$out"
+assert_eq "guard: nothing written on 8444 conflict" "absent" \
+    "$([[ -f "$d/avail/xray-media-portal" ]] && echo present || echo absent)"
+reset_guard
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_eq "guard: TLS ignores busy 8444" "0" "$rc"
+assert_contains "guard: TLS enable works with busy 8444" 'mediaportal applied: enabled' "$out"
+
+# 20. Own ENABLED portal is not a foreign conflict (ownership proven by the
+#     settings flag + the managed vhost): a reinstall behind our own 8080/443
+#     listeners succeeds; the same listeners with the portal disabled conflict.
+reset_guard
+: > "$stub/ssports"
+SECURITY=tls SEL_TCP=0 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for own-port test" "rc=$?"
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:443 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls SEL_TCP=0 mediaportal_enable 2>&1); rc=$?
+assert_eq "guard: own enabled portal not a conflict" "0" "$rc"
+reset_guard
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_false "guard: foreign 8080 listener conflicts" "$rc"
+assert_contains "guard: foreign 8080 named" '8080' "$out"
+: > "$stub/ssports"
+
+rm -f "$d"/*.copy "$d/other-vhost"
     rm -rf "$d"
+    export PATH="$path_was"
     if [[ -n "$msys_was" ]]; then export MSYS="$msys_was"; else unset MSYS; fi
 }
-# ─────────────────── SLICE 50: Media Portal second review fixes ─────────────
+
 slice_media_review2() {
     hdr "SLICE 50 — settings reload, Nginx control, renewal, domain change"
     local d; d=$(tmp_dir)
@@ -3136,7 +3293,7 @@ EOF2
     rm -rf "$d"
 }
 case "$SLICE" in
-    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal; slice_media_review2 ;;
+    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal; slice_media_guard; slice_media_review2 ;;
     selection) slice_selection ;;
     users)    slice_users ;;
     config)   slice_config ;;

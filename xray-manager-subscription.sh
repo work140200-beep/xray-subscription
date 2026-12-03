@@ -1707,32 +1707,80 @@ media_link_ok() {
     return 0
 }
 
-# Files the portal owns inside MEDIA_PORTAL_DIR (everything else is foreign).
+# Files the portal owns inside MEDIA_PORTAL_DIR (the relative path list).
 media_portal_file_manifest() {
     printf '%s\n' index.html styles.css app.js \
         assets/poster-neon.svg assets/poster-mountain.svg assets/poster-orbit.svg \
         assets/poster-signal.svg assets/poster-green.svg assets/poster-drive.svg
 }
 
+# Freshly generated portal content — the ownership FINGERPRINT (cached per
+# process). A file is owned by the project only when it is byte-identical to
+# what the generator produces: this never mistakes a user file that merely
+# shares a name, and still recognises legacy installs written before markers.
+media_portal_fingerprint_dir() {
+    if [[ -z "${MEDIA_FP_DIR:-}" || ! -d "$MEDIA_FP_DIR" ]]; then
+        MEDIA_FP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/media-fp.XXXXXX") || return 1
+        if [[ -n "${TMP_FILES+x}" ]]; then TMP_FILES+=("$MEDIA_FP_DIR"); fi
+        write_media_portal_files "$MEDIA_FP_DIR" || return 1
+    fi
+    printf '%s' "$MEDIA_FP_DIR"
+}
+
+media_file_ours() {
+    local path="$1" rel="$2"
+    [[ -f "$path" && ! -L "$path" ]] || return 1
+    # NOTE: no command substitution — MEDIA_FP_DIR must stay in the CURRENT
+    # shell so the caller's cleanup can remove the directory. The helper
+    # prints the path to stdout: redirect it, or it pollutes the caller's
+    # captured foreign-list output.
+    media_portal_fingerprint_dir >/dev/null || return 1
+    [[ -n "${MEDIA_FP_DIR:-}" && -d "$MEDIA_FP_DIR" ]] || return 1
+    cmp -s "$MEDIA_FP_DIR/$rel" "$path" 2>/dev/null && return 0
+    # Legacy installs (older generator versions): recognised by the portal's
+    # distinctive content signature — never by the file name alone.
+    case "$rel" in
+        index.html) grep -q 'Home Media Center' "$path" 2>/dev/null ;;
+        styles.css) grep -q 'Home Media\|7c5cff' "$path" 2>/dev/null ;;
+        app.js)     grep -q 'Home Media\|credentials are never sent' "$path" 2>/dev/null ;;
+        assets/*.svg) grep -q 'NEON HARBOR\|QUIET MOUNTAINS\|ORBIT NINE\|LAST SIGNAL\|GREENHOUSE\|MIDNIGHT DRIVE' "$path" 2>/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prints foreign entries inside MEDIA_PORTAL_DIR (empty = clean).
+# Returns 1 (MEDIA_DIR_ERR set) when the directory itself is a symlink to an
+# unknown target — a portal directory is never a link.
 media_dir_foreign() {
     local dir="$1" f rel
+    MEDIA_DIR_ERR=""
+    if [[ -L "$dir" ]]; then
+        MEDIA_DIR_ERR="$dir — symlink на неизвестный target; каталог портала не изменяется."
+        return 1
+    fi
     [[ -d "$dir" ]] || return 0
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
         rel="${f#"$dir"/}"
         [[ "$rel" == "assets" ]] && continue
-        media_portal_file_manifest | grep -qxF "$rel" || printf '%s\n' "$rel"
+        if [[ -d "$f" && ! -L "$f" ]]; then continue; fi   # nested dirs judged by their files
+        [[ -f "$f" && ! -L "$f" ]] || { printf '%s\n' "$rel"; continue; }
+        media_file_ours "$f" "$rel" || printf '%s\n' "$rel"
     done < <(find "$dir" -mindepth 1 2>/dev/null | LC_ALL=C sort)
 }
 
+# Removes ONLY provably owned files. Foreign leftovers (including inside
+# assets/) are preserved; a non-empty assets/ is NOT an error and never
+# triggers a rollback on its own.
 media_portal_remove_owned_files() {
     local dir="$1" rel rc=0
     [[ -d "$dir" ]] || return 0
     while IFS= read -r rel; do
-        [[ -f "$dir/$rel" ]] || continue
-        rm -f "$dir/$rel" 2>/dev/null || rc=1
+        if [[ -f "$dir/$rel" ]] && media_file_ours "$dir/$rel" "$rel"; then
+            rm -f "$dir/$rel" 2>/dev/null || rc=1
+        fi
     done < <(media_portal_file_manifest)
-    [[ -d "$dir/assets" ]] && { rmdir "$dir/assets" 2>/dev/null || rc=1; }
+    [[ -d "$dir/assets" ]] && { rmdir "$dir/assets" 2>/dev/null || true; }
     return "$rc"
 }
 
@@ -1819,6 +1867,20 @@ JQEOF
         rm -f "$tmp"; core_err "Проверка TLS fallback не прошла — конфигурация не заменена."; return 1
     fi
     chmod 640 "$tmp" 2>/dev/null || true
+    # Carry the ORIGINAL attributes over to the candidate: the xray service
+    # runs as user/group xray and must keep reading config.json after every
+    # enable/disable/reinstall (mode, owner and group are all preserved).
+    local omode="" ouid="" ogid=""
+    omode=$(stat -c '%a' "$f" 2>/dev/null) || omode=""
+    ouid=$(stat -c '%u' "$f" 2>/dev/null) || ouid=""
+    ogid=$(stat -c '%g' "$f" 2>/dev/null) || ogid=""
+    if [[ -n "$ouid" && -n "$ogid" ]]; then
+        chown "$ouid:$ogid" "$tmp" 2>/dev/null \
+            || chown --reference="$f" "$tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$omode" ]]; then
+        chmod "$omode" "$tmp" 2>/dev/null || chmod --reference="$f" "$tmp" 2>/dev/null || true
+    fi
     # Validate the CANDIDATE config before it replaces the active one: a failed
     # xray run -test must not leave a broken config on disk.
     if have xray; then
@@ -1838,6 +1900,16 @@ JQEOF
 # really reloaded, and removes all temporary backups. settings_set failures
 # are never suppressed. Partial rollbacks are reported explicitly.
 mediaportal_apply() {
+    local enable="$1" rc=0
+    # Transactional core; the wrapper guarantees the ownership fingerprint
+    # directory is removed on EVERY exit path (refusal, rollback, success).
+    mediaportal_apply_tx "$enable" || rc=1
+    rm -rf "${MEDIA_FP_DIR:-}" 2>/dev/null
+    MEDIA_FP_DIR=""
+    return "$rc"
+}
+
+mediaportal_apply_tx() {
     local enable="$1" domain cert key mode public site link mask_site reality
     mode="${ACME_MODE:-own-nginx}"
     if [[ "$mode" == "existing-webroot" ]]; then
@@ -1865,8 +1937,19 @@ mediaportal_apply() {
     if [[ -n "$busy" ]]; then
         core_err "Порт(ы) уже заняты другими службами: $busy — система не изменена."; return 1
     fi
-    local foreign
-    foreign=$(media_dir_foreign "$MEDIA_PORTAL_DIR")
+    local foreign dfrc=0
+    # The fingerprint dir must exist in THIS shell: media_dir_foreign runs in a
+    # command substitution and its MEDIA_FP_DIR would be lost (and leaked).
+    media_portal_fingerprint_dir >/dev/null 2>&1 || { core_err "Не удалось подготовить проверку владения файлами портала."; return 1; }
+    foreign=$(media_dir_foreign "$MEDIA_PORTAL_DIR") || dfrc=1
+    if [[ "$dfrc" != 0 ]]; then
+        if [[ -L "$MEDIA_PORTAL_DIR" ]]; then
+            core_err "$MEDIA_PORTAL_DIR — symlink на неизвестный target; каталог портала не изменяется."
+        else
+            core_err "${MEDIA_DIR_ERR:-$MEDIA_PORTAL_DIR — недоступен для проверки владения.}"
+        fi
+        return 1
+    fi
     if [[ -n "$foreign" && "$enable" == 1 ]]; then
         core_err "$MEDIA_PORTAL_DIR содержит файлы не портала ($(printf '%s ' $foreign)) — операция прервана до изменений."
         return 1
@@ -1878,17 +1961,31 @@ mediaportal_apply() {
     chmod 700 "$tx" 2>/dev/null || true
     TMP_FILES+=("$tx")
 
+    # ── MANDATORY snapshots: every cp is verified; a failure aborts BEFORE
+    #    the first mutation. Flags are set only after a verified copy. ────
     local S_site=0 S_link=0 S_link_target="" S_mask=0 S_files=0 S_config=0
-    local old_setting reload_done=0 wrote_files=0 patched=0 failmsg=""
+    local old_setting reload_done=0 wrote_files=0 patched=0 failmsg="" snap_fail=""
     old_setting="$(settings_get media_portal 2>/dev/null || echo 0)"
-    [[ -f "$site" ]] && { cp -a "$site" "$tx/site" 2>/dev/null || true; S_site=1; }
+    mp_backup() {
+        local src="$1" dst="$2" flag="$3"
+        cp -a "$src" "$dst" 2>/dev/null || { snap_fail="$src"; return 1; }
+        [[ -s "$dst" || -d "$dst" || -L "$dst" ]] || { snap_fail="$src"; return 1; }
+        local -n ref="$flag"; ref=1
+        return 0
+    }
+    if [[ -f "$site" ]]; then mp_backup "$site" "$tx/site" S_site; fi
     if [[ -L "$link" || -e "$link" ]]; then
         S_link=1
         S_link_target="$(readlink "$link" 2>/dev/null || echo '')"
     fi
-    [[ -f "$mask_site" ]] && { cp -a "$mask_site" "$tx/mask" 2>/dev/null || true; S_mask=1; }
-    [[ -d "$MEDIA_PORTAL_DIR" ]] && { cp -a "$MEDIA_PORTAL_DIR" "$tx/portal" 2>/dev/null || true; S_files=1; }
-    [[ -f "${CONFIG_FILE:-/nonexistent}" ]] && { cp -a "$CONFIG_FILE" "$tx/config.json" 2>/dev/null || true; S_config=1; }
+    if [[ "$reality" == 1 && -f "$mask_site" ]]; then mp_backup "$mask_site" "$tx/mask" S_mask; fi
+    if [[ -d "$MEDIA_PORTAL_DIR" ]]; then mp_backup "$MEDIA_PORTAL_DIR" "$tx/portal" S_files; fi
+    if [[ -f "${CONFIG_FILE:-/nonexistent}" ]]; then mp_backup "$CONFIG_FILE" "$tx/config.json" S_config; fi
+    if [[ -n "$snap_fail" ]]; then
+        rm -rf "$tx" 2>/dev/null
+        core_err "Не удалось создать резервную копию $snap_fail — операция отменена до любых изменений."
+        return 1
+    fi
 
     mediaportal_rollback() {
         local r=0
@@ -3808,7 +3905,10 @@ settings_set hy2_cert "$TLS_DIR/fullchain.pem"
 settings_set hy2_key "$TLS_DIR/privkey.pem"
 settings_set xray_version "$XRAY_VERSION"
 settings_set hy2_version "$HY2_VERSION"
-settings_set media_portal "${MEDIA_ENABLED:-0}"
+# The portal flag is raised to 1 ONLY after the portal block below has passed
+# its pre-flight AND applied+validated everything; a failed install must never
+# advertise a ready portal.
+settings_set media_portal 0
 printf '%s\n' "$DOMAIN" > "$ROOT_DIR/server-address"
 
 # Home Media Portal: static site served by the already installed Nginx.
@@ -3825,15 +3925,29 @@ if [[ "$MEDIA_ENABLED" == 1 ]]; then
     [[ "$SEL_TCP" != 1 ]] && MEDIA_PUBLIC_HTTPS=1
     MEDIA_BUSY=$(media_port_conflicts "$MEDIA_PUBLIC_HTTPS") || MEDIA_BUSY="$MEDIA_BUSY"
     [[ -z "$MEDIA_BUSY" ]] || die "Порт(ы) уже заняты другими службами: $MEDIA_BUSY — установка прервана."
+    # Portal directory must hold only project-owned content before we write
+    # (a symlinked directory or foreign files abort the installation).
+    # The fingerprint dir must exist in THIS shell: media_dir_foreign runs in a
+    # command substitution and would otherwise create (and leak) its own.
+    media_portal_fingerprint_dir >/dev/null 2>&1 || die "Не удалось подготовить проверку владения файлами портала."
+    if [[ -L "$MEDIA_PORTAL_DIR" ]]; then
+        die "$MEDIA_PORTAL_DIR — symlink на неизвестный target; установка прервана."
+    fi
+    MEDIA_FOREIGN=$(media_dir_foreign "$MEDIA_PORTAL_DIR") || die "${MEDIA_DIR_ERR:-Некорректный каталог медиапортала.}"
+    [[ -z "$MEDIA_FOREIGN" ]] || die "$MEDIA_PORTAL_DIR содержит файлы не портала ($(printf '%s ' $MEDIA_FOREIGN)) — установка прервана."
     write_media_portal_files "$MEDIA_PORTAL_DIR" \
         || die "Не удалось записать статические файлы медиапортала."
     gen_media_vhost "$DOMAIN" "$CERT_FILE" "$KEY_FILE" "$MEDIA_PUBLIC_HTTPS" \
         > "$MEDIA_SITE" \
         || die "Не удалось сформировать vhost медиапортала."
     ln -sfn "$MEDIA_SITE" "$MEDIA_LINK" || die "Не удалось создать symlink медиапортала."
-    settings_set media_portal 1 || die "Не удалось сохранить media_portal в .settings."
     nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация nginx после медиапортала."
-    systemctl reload nginx >/dev/null 2>&1 || true
+    # A failed reload must NOT be suppressed: the portal is reported ready only
+    # when Nginx really runs the new configuration.
+    systemctl reload nginx >/dev/null 2>&1 \
+        || systemctl restart nginx >/dev/null 2>&1 \
+        || die "Не удалось перезагрузить nginx — медиапортал не активирован."
+    settings_set media_portal 1 || die "Не удалось сохранить media_portal в .settings."
     # Site availability check: plain local fallback listener must answer.
     if command -v curl >/dev/null 2>&1; then
         curl -fsS --max-time 10 "http://127.0.0.1:${MEDIA_HTTP_PORT}/" 2>/dev/null \
@@ -4068,6 +4182,36 @@ case "$cmd" in
     valid_server_domain "$domain" || die "${CORE_ERR:-Некорректный домен.}"
     svr_ip=$(expected_server_ip)
     check_a_records "$domain" "$(dns_a "$domain")" "$svr_ip" || die "A-записи нового домена не указывают на сервер."
+
+    # P1: managed Media Portal / REALITY vhost files must be provably ours
+    # BEFORE anything else in this transaction. A foreign regular file,
+    # directory or symlink at the sites-available path is never overwritten;
+    # the operation refuses before Certbot, certificate install, .settings,
+    # Xray config or any reload (no backups created yet, nothing to clean).
+    if [[ "${MEDIA_ENABLED:-0}" == 1 && "$ACME_MODE" == "own-nginx" ]]; then
+        MEDIA_AVAIL_DIR="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+        MEDIA_ENABLED_DIR="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+        media_site_ok "${MEDIA_AVAIL_DIR}/xray-media-portal" xray-media-portal "${MEDIA_HTTP_PORT}" \
+            || die "Медиапортал: ${CORE_ERR:-чужой vhost} — смена домена прервана."
+        # An enabled symlink is accepted only when it points at OUR managed
+        # vhost (physical identity) — a link to a foreign target is refused.
+        sd_link_owned() { # link site_file what
+            local l="$1" s="$2" what="$3" t
+            [[ -L "$l" ]] || return 0
+            t=$(readlink "$l" 2>/dev/null) || t=""
+            if [[ -n "$t" ]] && { { [[ -e "$s" ]] && [[ "$t" -ef "$s" ]]; } \
+                    || { [[ ! -e "$s" ]] && [[ "$t" == "$s" ]]; }; }; then
+                return 0
+            fi
+            die "$what: enabled-symlink ${l} ведёт на ${t:-нечитаемый target} (чужой) — смена домена прервана."
+        }
+        sd_link_owned "${MEDIA_ENABLED_DIR}/xray-media-portal" "${MEDIA_AVAIL_DIR}/xray-media-portal" "Медиапортал"
+        if [[ "$SECURITY" == reality ]]; then
+            media_site_ok "${MEDIA_AVAIL_DIR}/xray-mask" xray-mask "${MASK_LOCAL_PORT}" \
+                || die "REALITY fallback: ${CORE_ERR:-чужой vhost} — смена домена прервана."
+            sd_link_owned "${MEDIA_ENABLED_DIR}/xray-mask" "${MEDIA_AVAIL_DIR}/xray-mask" "REALITY fallback"
+        fi
+    fi
 
     # ---- Transaction snapshot. Everything below is reversible. --------------
     # Nothing is created when it did not exist before the operation.

@@ -1047,7 +1047,136 @@ cmp -s "$SCRATCH/apache-site.copy" "$MEDIA_AVAIL/apache-site.conf" \
 assert_eq "ctl guard: managed ACME vhost not written in webroot mode" "absent" \
   "$([[ -e "$MEDIA_AVAIL/xray-acme" ]] && echo present || echo absent)"
 rm -f "$SCRATCH/apache-site.copy" "$SCRATCH/foreign-vhost.copy"
-printf '\n=== setdomain with Media Portal ===\n'
+
+# F. setdomain ownership: foreign objects at managed vhost paths refuse BEFORE
+#    Certbot — originals byte-identical, no backup leftovers.
+SD_STUB2="$SCRATCH/sd-own-stub"; SD_AV2="$SCRATCH/sd-own-avail"; SD_EN2="$SCRATCH/sd-own-enabled"
+SD_LE2="$SCRATCH/sd-own-le/live"; SD_WEB2="$SCRATCH/sd-own-web"; SD_LOG2="$SCRATCH/sd-own-syscall.log"
+SD_TMP2="$SCRATCH/sd-own-tmp"; mkdir -p "$SD_STUB2" "$SD_AV2" "$SD_EN2" "$SD_WEB2" "$SD_TMP2" "$ETC/tls" "$SD_LE2/new.example.com"
+: > "$SD_LOG2"
+cat > "$SD_STUB2/systemctl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SD_LOG2"
+exit 0
+EOF
+cat > "$SD_STUB2/nginx" <<EOF
+#!/bin/bash
+printf 'nginx %s\n' "\$*" >> "$SD_LOG2"
+exit 0
+EOF
+cat > "$SD_STUB2/certbot" <<EOF
+#!/bin/bash
+printf 'certbot %s\n' "\$*" >> "$SD_LOG2"
+printf 'CERT\n' > "$SD_LE2/new.example.com/fullchain.pem"
+printf 'KEY\n' > "$SD_LE2/new.example.com/privkey.pem"
+exit 0
+EOF
+cat > "$SD_STUB2/xray" <<EOF
+#!/bin/bash
+printf 'xray %s\n' "\$*" >> "$SD_LOG2"
+exit 0
+EOF
+chmod +x "$SD_STUB2"/*
+run_ctl_own() {
+  PATH="$(shell_path "$SD_STUB2"):$P02PATH:$PATH" TMPDIR="$SD_TMP2" \
+  ACME_WEBROOT="$SD_WEB2" LE_LIVE="$SD_LE2" \
+  NGINX_SITES_AVAILABLE="$SD_AV2" NGINX_SITES_ENABLED="$SD_EN2" \
+  bash "$BIN/xrayctl" "$@" 2>&1
+}
+sd_settle_settings() {
+    cat > "$SETTINGS_FILE" <<EOF
+sel_tcp: 1
+sel_xhttp: 0
+sel_hy2: 0
+security: $1
+domain: vpn.example.com
+email: admin@example.com
+tcp_port: 443
+xhttp_port: 8443
+hy2_port: 443
+acme_mode: own-nginx
+acme_webroot: $SD_WEB2
+media_portal: 1
+cert_file: $ETC/tls/fullchain.pem
+key_file: $ETC/tls/privkey.pem
+shortid: aaaaaaaaaaaaaaaa
+reality_public: pubstub
+fp: chrome
+mask_path: /mask
+mask_local_port: 8444
+shortids: ["aaaaaaaaaaaaaaaa"]
+hy2_obfs: no
+EOF
+}
+sd_backup_count() { find "$SD_TMP2" -mindepth 1 -maxdepth 1 -name 'sd-*' 2>/dev/null | wc -l | tr -d ' '; }
+
+# F1: foreign REGULAR FILE at sites-available/xray-media-portal.
+sd_settle_settings tls
+: > "$SD_LOG2"
+printf 'server { listen 80; }\n' > "$SD_AV2/xray-media-portal"
+cp -a "$SD_AV2/xray-media-portal" "$SCRATCH/sd-f1.copy"
+out=$(printf 'new.example.com\n' | run_ctl_own setdomain); rc=$?
+assert_false "setdomain guard: foreign media vhost refused" "$rc"
+assert_contains "setdomain guard: foreign media vhost path named" 'xray-media-portal' "$out"
+cmp -s "$SCRATCH/sd-f1.copy" "$SD_AV2/xray-media-portal" \
+    && ok "setdomain guard: foreign media vhost byte-identical" || bad "setdomain guard: foreign media vhost byte-identical" "changed"
+assert_eq "setdomain guard: F1 certbot not called" "0" "$(grep -c '^certbot' "$SD_LOG2" 2>/dev/null || true)"
+assert_eq "setdomain guard: F1 no transaction backups" "0" "$(sd_backup_count)"
+rm -f "$SD_AV2/xray-media-portal" "$SCRATCH/sd-f1.copy"
+
+# F2: foreign SYMLINK at sites-enabled/xray-media-portal.
+sd_settle_settings tls
+: > "$SD_LOG2"
+printf 'server { listen 80; }\n' > "$SD_AV2/other-media"
+ln -sfn "$SD_AV2/other-media" "$SD_EN2/xray-media-portal"
+cp -a "$SD_AV2/other-media" "$SCRATCH/sd-f2.copy"
+out=$(printf 'new.example.com\n' | run_ctl_own setdomain); rc=$?
+assert_false "setdomain guard: foreign media symlink refused" "$rc"
+assert_contains "setdomain guard: foreign media symlink named" 'xray-media-portal' "$out"
+assert_true "setdomain guard: foreign media symlink intact" \
+    "$([[ "$(readlink "$SD_EN2/xray-media-portal")" -ef "$SD_AV2/other-media" ]] && echo 0 || echo 1)"
+cmp -s "$SCRATCH/sd-f2.copy" "$SD_AV2/other-media" \
+    && ok "setdomain guard: foreign media symlink target byte-identical" || bad "setdomain guard: foreign media symlink target byte-identical" "changed"
+assert_eq "setdomain guard: F2 certbot not called" "0" "$(grep -c '^certbot' "$SD_LOG2" 2>/dev/null || true)"
+assert_eq "setdomain guard: F2 no transaction backups" "0" "$(sd_backup_count)"
+rm -f "$SD_EN2/xray-media-portal" "$SD_AV2/other-media" "$SCRATCH/sd-f2.copy"
+
+# F3: foreign REGULAR FILE at sites-available/xray-mask (REALITY).
+sd_settle_settings reality
+: > "$SD_LOG2"
+printf 'server { listen 8444; }\n' > "$SD_AV2/xray-mask"
+cp -a "$SD_AV2/xray-mask" "$SCRATCH/sd-f3.copy"
+out=$(printf 'new.example.com\n' | run_ctl_own setdomain); rc=$?
+assert_false "setdomain guard: foreign mask vhost refused" "$rc"
+assert_contains "setdomain guard: foreign mask path named" 'xray-mask' "$out"
+cmp -s "$SCRATCH/sd-f3.copy" "$SD_AV2/xray-mask" \
+    && ok "setdomain guard: foreign mask vhost byte-identical" || bad "setdomain guard: foreign mask vhost byte-identical" "changed"
+assert_eq "setdomain guard: F3 certbot not called" "0" "$(grep -c '^certbot' "$SD_LOG2" 2>/dev/null || true)"
+assert_eq "setdomain guard: F3 no transaction backups" "0" "$(sd_backup_count)"
+rm -f "$SD_AV2/xray-mask" "$SCRATCH/sd-f3.copy"
+
+# F4: foreign SYMLINK at sites-enabled/xray-mask (REALITY).
+sd_settle_settings reality
+: > "$SD_LOG2"
+printf 'server { listen 8444; }\n' > "$SD_AV2/other-mask"
+ln -sfn "$SD_AV2/other-mask" "$SD_EN2/xray-mask"
+out=$(printf 'new.example.com\n' | run_ctl_own setdomain); rc=$?
+assert_false "setdomain guard: foreign mask symlink refused" "$rc"
+assert_true "setdomain guard: foreign mask symlink intact" \
+    "$([[ "$(readlink "$SD_EN2/xray-mask")" -ef "$SD_AV2/other-mask" ]] && echo 0 || echo 1)"
+assert_eq "setdomain guard: F4 certbot not called" "0" "$(grep -c '^certbot' "$SD_LOG2" 2>/dev/null || true)"
+assert_eq "setdomain guard: F4 no transaction backups" "0" "$(sd_backup_count)"
+rm -f "$SD_EN2/xray-mask" "$SD_AV2/other-mask"
+
+# F5: sanity — clean dirs (no managed objects) still allow the domain change.
+sd_settle_settings tls
+: > "$SD_LOG2"
+out=$(printf 'new.example.com\n' | run_ctl_own setdomain); rc=$?
+printf '%s\n' "$out" > "$SCRATCH/f5-out.txt"
+assert_eq "setdomain guard: clean run succeeds" "0" "$rc"
+assert_contains "setdomain guard: domain updated" 'Домен обновлён' "$out"
+assert_contains "setdomain guard: clean run used certbot" "certbot" "$(cat "$SD_LOG2")"
+
 SD_STUB="$SCRATCH/setdomain-stub"; SD_LOG="$SCRATCH/setdomain-syscall.log"
 SD_AVAIL="$SCRATCH/nginx/sd-available"; SD_ENABLED="$SCRATCH/nginx/sd-enabled"
 SD_LE="$SCRATCH/le-live"; SD_WEB="$SCRATCH/sd-webroot"

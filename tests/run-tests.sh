@@ -2822,6 +2822,28 @@ for a in "\$@"; do
 done
 exec "$real_cp" "\$@"
 EOF2
+    # Attribute failure injection: chown/chmod on the candidate config fail
+    # while MEDIA_ATTR_FAIL=1 is exported (attribute-transfer test).
+    local real_chown real_chmod
+    real_chown=$(command -v chown); real_chmod=$(command -v chmod)
+    cat > "$stub/chown" <<EOF2
+#!/bin/bash
+for a in "\$@"; do
+    case "\$a" in
+        */tmp.*) [ "\${MEDIA_ATTR_FAIL:-0}" = 1 ] && exit 1 ;;
+    esac
+done
+exec "$real_chown" "\$@"
+EOF2
+    cat > "$stub/chmod" <<EOF2
+#!/bin/bash
+for a in "\$@"; do
+    case "\$a" in
+        */tmp.*) [ "\${MEDIA_ATTR_FAIL:-0}" = 1 ] && exit 1 ;;
+    esac
+done
+exec "$real_chmod" "\$@"
+EOF2
     chmod +x "$stub"/*
     : > "$stub/ssports"
     printf 'active\n' > "$stub/nginx.state"
@@ -3000,23 +3022,64 @@ EOF2
     assert_false "guard: busy 8444 refuses" "$rc"
     assert_contains "guard: 8444 named" '8444' "$out"
 
-    # 14. Ownership by CONTENT, not by name: a user file coincidentally named
-#     index.html is foreign for enable AND preserved by disable.
+    # 14. Ownership by exact CONTENT: user files that merely share a name or
+#     contain a portal-ish marker are foreign and NEVER deleted.
 reset_guard
-write_media_portal_files "$MEDIA_PORTAL_DIR" >/dev/null 2>&1
-printf '<html>MY OWN HOMEPAGE, NOT the portal</html>\n' > "$MEDIA_PORTAL_DIR/index.html"
+SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for user-files" "rc=$?"
+# (a) user styles.css containing only the accent colour
+printf ':root { --accent: #7c5cff; }\n/* my own styles */\n' > "$MEDIA_PORTAL_DIR/styles.css"
+user_css=$(cat "$MEDIA_PORTAL_DIR/styles.css")
+# (b) user index.html containing the portal title but not the portal
+printf '<html><head><title>Home Media Center</title></head><body>my page</body></html>\n' > "$MEDIA_PORTAL_DIR/index.html"
 user_index=$(cat "$MEDIA_PORTAL_DIR/index.html")
-out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
-assert_false "guard: user-named index.html refuses enable" "$rc"
-assert_contains "guard: foreign content named" 'index.html' "$out"
-assert_eq "guard: user index.html byte-identical after refusal" "$user_index" "$(cat "$MEDIA_PORTAL_DIR/index.html")"
-SECURITY=tls mediaportal_enable >/dev/null 2>&1 || true
-rm -f "$MEDIA_PORTAL_DIR/index.html"
-printf '%s\n' "$user_index" > "$MEDIA_PORTAL_DIR/index.html"
+# (c) user app.js containing the demo note
+printf '// credentials are never sent\nconsole.log("my app");\n' > "$MEDIA_PORTAL_DIR/app.js"
+user_js=$(cat "$MEDIA_PORTAL_DIR/app.js")
+out=$(SECURITY=tls mediaportal_reinstall 2>&1); rc=$?
+assert_false "guard: marker-only user files refuse reinstall" "$rc"
+assert_contains "guard: foreign styles.css named" 'styles.css' "$out"
+assert_contains "guard: foreign index.html named" 'index.html' "$out"
+assert_contains "guard: foreign app.js named" 'app.js' "$out"
+# real disable: all three user files must survive byte-identical,
+# while the untouched owned files are removed.
 out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
-assert_eq "guard: disable keeps user file (rc)" "0" "$rc"
-assert_eq "guard: user index.html preserved by disable" "$user_index" "$(cat "$MEDIA_PORTAL_DIR/index.html")"
-rm -f "$MEDIA_PORTAL_DIR/index.html"
+assert_eq "guard: disable rc with foreign-named files" "0" "$rc"
+assert_eq "guard: user styles.css preserved" "$user_css" "$(cat "$MEDIA_PORTAL_DIR/styles.css" 2>/dev/null)"
+assert_eq "guard: user index.html preserved" "$user_index" "$(cat "$MEDIA_PORTAL_DIR/index.html" 2>/dev/null)"
+assert_eq "guard: user app.js preserved" "$user_js" "$(cat "$MEDIA_PORTAL_DIR/app.js" 2>/dev/null)"
+[[ -f "$MEDIA_PORTAL_DIR/assets/poster-neon.svg" ]] && bad "guard: owned svg removed with foreign files" "svg kept" \
+    || ok "guard: owned svg removed with foreign files"
+assert_eq "guard: media_portal flag cleared" "0" "$(settings_get media_portal)"
+assert_eq "guard: enabled symlink removed" "absent" \
+    "$([[ -e "$d/enabled/xray-media-portal" ]] && echo present || echo absent)"
+rm -f "$MEDIA_PORTAL_DIR/styles.css" "$MEDIA_PORTAL_DIR/index.html" "$MEDIA_PORTAL_DIR/app.js"
+
+# 14b. REAL portal files (the only generator revision in history — exact
+#      fingerprints) are recognised and removed by disable.
+reset_guard
+out=$(SECURITY=tls mediaportal_enable 2>&1)
+assert_contains "guard: portal enable for legacy-recognition" 'mediaportal applied: enabled' "$out"
+# The fingerprint dir is created in THIS shell first: the ownership checks
+# below run inside command substitutions and their own copies would leak.
+media_portal_fingerprint_dir >/dev/null 2>&1
+assert_true "guard: generated index.html is owned" \
+    "$(media_file_ours "$MEDIA_PORTAL_DIR/index.html" index.html && echo 0 || echo 1)"
+assert_true "guard: generated poster svg is owned" \
+    "$(media_file_ours "$MEDIA_PORTAL_DIR/assets/poster-neon.svg" assets/poster-neon.svg && echo 0 || echo 1)"
+printf ':root { --accent: #7c5cff; }\n' > "$MEDIA_PORTAL_DIR/user.css"
+assert_false "guard: user css with marker is NOT owned" \
+    "$(media_file_ours "$MEDIA_PORTAL_DIR/user.css" styles.css >/dev/null 2>&1; echo $?)"
+rm -f "$MEDIA_PORTAL_DIR/user.css"
+# Remove the fingerprint dir this test created (an apply transaction would
+# have cleaned it via its wrapper).
+rm -rf "${MEDIA_FP_DIR:-}" 2>/dev/null; MEDIA_FP_DIR=""
+out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
+assert_eq "guard: disable of clean portal rc" "0" "$rc"
+[[ -f "$MEDIA_PORTAL_DIR/index.html" ]] && bad "guard: owned index removed on disable" "kept" \
+    || ok "guard: owned index removed on disable"
+assert_eq "guard: portal dir removed when fully owned" "absent" \
+    "$([[ -d "$MEDIA_PORTAL_DIR" ]] && echo present || echo absent)"
+rm -f "$MEDIA_PORTAL_DIR/user.css"
 
 # 15. MEDIA_PORTAL_DIR as a symlink refuses (unknown target).
 reset_guard
@@ -3082,6 +3145,38 @@ case "$(uname -s)" in
         assert_eq "guard: config mode preserved" "640" "$(stat -c '%a' "$cfg")"
         assert_eq "guard: mode preserved after disable" "640" "$(stat -c '%a' "$cfg")" ;;
 esac
+# 18b. Attribute transfer is mandatory: a failing chmod/chown keeps the
+#      original config byte-identical and returns an error. The mandatory
+#      chmod branch only fires when the candidate mode differs from the
+#      original — on MSYS/NTFS both are reported as 644 (chmod is not
+#      representable), so the injection is exercised on real POSIX filesystems.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        ok "guard: attribute failure injection [deferred: $(uname -s) cannot represent a mode difference]"
+        ;;
+    *)
+        reset_guard
+        printf '{"inbounds":[{"protocol":"vless","streamSettings":{"network":"tcp","security":"tls"},"tag":"vless-tcp","settings":{"clients":[]}}]}\n' > "$cfg"
+        chmod 640 "$cfg"
+        attr_orig=$(sha256sum "$cfg" | cut -d' ' -f1)
+        export MEDIA_ATTR_FAIL=1
+        out=$(MEDIA_HTTP_PORT=8080 media_patch_xray_config 1 2>&1); rc=$?
+        assert_false "guard: chmod failure refuses the patch" "$rc"
+        assert_contains "guard: attribute failure reported" 'режим конфигурации' "$out"
+        unset MEDIA_ATTR_FAIL
+        assert_eq "guard: original config byte-identical after attribute failure" "$attr_orig" "$(sha256sum "$cfg" | cut -d' ' -f1)"
+        assert_not_contains "guard: no fallback after attribute failure" 'fallbacks' "$(cat "$cfg")"
+        local attr_mode_before; attr_mode_before=$(stat -c '%a' "$cfg")
+        # A second failure is idempotent: still refused, original intact.
+        export MEDIA_ATTR_FAIL=1
+        out=$(MEDIA_HTTP_PORT=8080 media_patch_xray_config 1 2>&1); rc=$?
+        assert_false "guard: attribute failure refuses again" "$rc"
+        unset MEDIA_ATTR_FAIL
+        assert_eq "guard: original config still byte-identical" "$attr_orig" "$(sha256sum "$cfg" | cut -d' ' -f1)"
+        assert_eq "guard: config mode unchanged after failures" "$attr_mode_before" "$(stat -c '%a' "$cfg")"
+        ;;
+esac
+
 if id xray >/dev/null 2>&1; then
     local reader
     reader=$(command -v runuser >/dev/null 2>&1 && echo runuser || echo none)
@@ -3101,6 +3196,35 @@ else
     ok "guard: xray user read check [deferred: no xray user in this environment]"
 fi
 
+# 18c. Enabled symlink of the REALITY mask: foreign link/file/directory
+#      refuses before any change (enable and disable).
+for kind in symlink regular directory; do
+    reset_guard
+    SECURITY=reality mediaportal_enable >/dev/null 2>&1 || bad "guard: reality enable for mask-link ($kind)" "rc=$?"
+    rm -f "$d/enabled/xray-mask"
+    prior_mask=$(cat "$d/avail/xray-mask")
+    case "$kind" in
+        symlink)
+            printf 'server { listen 8444; }\n' > "$d/avail/other-mask-vhost"
+            ln -s "$d/avail/other-mask-vhost" "$d/enabled/xray-mask"
+            foreign_tgt=$(readlink "$d/enabled/xray-mask") ;;
+        regular)
+            printf 'MINE\n' > "$d/enabled/xray-mask" ;;
+        directory)
+            mkdir -p "$d/enabled/xray-mask"; printf 'inside\n' > "$d/enabled/xray-mask/keep.txt" ;;
+    esac
+    foreign_content=$(find "$d/enabled/xray-mask" -mindepth 1 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+    out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: foreign mask enabled $kind refused (enable)" "$rc"
+    assert_contains "guard: foreign mask enabled path named ($kind)" 'xray-mask' "$out"
+    assert_eq "guard: foreign mask enabled object untouched ($kind)" "$foreign_content" \
+        "$(find "$d/enabled/xray-mask" -mindepth 1 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+    out=$(SECURITY=reality mediaportal_disable 2>&1); rc=$?
+    assert_false "guard: foreign mask enabled $kind refused (disable)" "$rc"
+    assert_eq "guard: mask vhost untouched by refusal ($kind)" "$prior_mask" "$(cat "$d/avail/xray-mask")"
+done
+rm -f "$d/avail/other-mask-vhost"
+
 # 19. Port 8444 via stub ss: required only with REALITY.
 printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
 reset_guard
@@ -3114,9 +3238,38 @@ out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
 assert_eq "guard: TLS ignores busy 8444" "0" "$rc"
 assert_contains "guard: TLS enable works with busy 8444" 'mediaportal applied: enabled' "$out"
 
-# 20. Own ENABLED portal is not a foreign conflict (ownership proven by the
-#     settings flag + the managed vhost): a reinstall behind our own 8080/443
-#     listeners succeeds; the same listeners with the portal disabled conflict.
+# 20. Per-port ownership: 8080 ← xray-media-portal, 8444 ← xray-mask,
+#     public 443 ← the portal's own public listener. The portal vhost proves
+#     NOTHING about 8444.
+# (1) REALITY + own active mask listener → reinstall allowed.
+reset_guard
+: > "$stub/ssports"
+SECURITY=reality mediaportal_enable >/dev/null 2>&1 || bad "guard: reality enable for port ownership" "rc=$?"
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+[[ "$rc" != 0 ]] && printf '%s\n' "$out" > /tmp/guard-case1.txt
+assert_eq "guard: own mask listener allows REALITY reinstall" "0" "$rc"
+# (2) REALITY + foreign listener on 8444 → refuse with 8444 named.
+reset_guard
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+assert_false "guard: foreign 8444 listener refuses REALITY" "$rc"
+assert_contains "guard: foreign 8444 named" '8444' "$out"
+# (3) REALITY + portal enabled but mask vhost absent → no 8444 ownership.
+reset_guard
+SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: tls enable for mask-missing case" "rc=$?"
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+assert_false "guard: missing mask vhost loses 8444 ownership" "$rc"
+assert_contains "guard: 8444 named without ownership proof" '8444' "$out"
+# (4) TLS + busy 8444 → 8444 not required, enable succeeds.
+reset_guard
+: > "$stub/ssports"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+assert_eq "guard: TLS ignores busy 8444" "0" "$rc"
+assert_contains "guard: TLS enable with busy 8444" 'mediaportal applied: enabled' "$out"
+# (5) Own ENABLED portal behind own 8080+443 listeners: allowed.
 reset_guard
 : > "$stub/ssports"
 SECURITY=tls SEL_TCP=0 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for own-port test" "rc=$?"
@@ -3136,6 +3289,7 @@ rm -f "$d"/*.copy "$d/other-vhost"
     if [[ -n "$msys_was" ]]; then export MSYS="$msys_was"; else unset MSYS; fi
 }
 
+# ─────────────────── SLICE 50: Media Portal second review fixes ─────────────
 slice_media_review2() {
     hdr "SLICE 50 — settings reload, Nginx control, renewal, domain change"
     local d; d=$(tmp_dir)

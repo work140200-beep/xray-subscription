@@ -1727,6 +1727,15 @@ media_portal_fingerprint_dir() {
     printf '%s' "$MEDIA_FP_DIR"
 }
 
+# A file is owned by the project ONLY when it is byte-identical to what the
+# generator produces. This is deliberately the ONLY proof:
+# - the generator has been byte-identical across every portal revision in
+#   history (verified: sha256 of write_media_portal_files matches from the
+#   first portal commit to HEAD), so the exact fingerprint IS the legacy
+#   recognition — no separate legacy markers are needed;
+# - loose markers (a colour, a phrase) can never prove ownership: a user file
+#   that happens to contain them must NOT be deleted. Unknown or user-modified
+#   files are foreign: enable refuses, disable preserves them.
 media_file_ours() {
     local path="$1" rel="$2"
     [[ -f "$path" && ! -L "$path" ]] || return 1
@@ -1736,16 +1745,7 @@ media_file_ours() {
     # captured foreign-list output.
     media_portal_fingerprint_dir >/dev/null || return 1
     [[ -n "${MEDIA_FP_DIR:-}" && -d "$MEDIA_FP_DIR" ]] || return 1
-    cmp -s "$MEDIA_FP_DIR/$rel" "$path" 2>/dev/null && return 0
-    # Legacy installs (older generator versions): recognised by the portal's
-    # distinctive content signature — never by the file name alone.
-    case "$rel" in
-        index.html) grep -q 'Home Media Center' "$path" 2>/dev/null ;;
-        styles.css) grep -q 'Home Media\|7c5cff' "$path" 2>/dev/null ;;
-        app.js)     grep -q 'Home Media\|credentials are never sent' "$path" 2>/dev/null ;;
-        assets/*.svg) grep -q 'NEON HARBOR\|QUIET MOUNTAINS\|ORBIT NINE\|LAST SIGNAL\|GREENHOUSE\|MIDNIGHT DRIVE' "$path" 2>/dev/null ;;
-        *) return 1 ;;
-    esac
+    cmp -s "$MEDIA_FP_DIR/$rel" "$path" 2>/dev/null
 }
 
 # Prints foreign entries inside MEDIA_PORTAL_DIR (empty = clean).
@@ -1799,34 +1799,49 @@ media_port_listening() {
     return 1
 }
 
-# Prints the conflicting ports (space separated). Ports that belong to our
-# OWN already-enabled portal (reinstall case) are not conflicts. Tests may
-# force the list deterministically via MEDIA_PORTS_BUSY_OVERRIDE.
+# Prints the conflicting ports (space separated). Ownership of a listener is
+# proven per port and per object — the xray-media-portal vhost proves NOTHING
+# about 8444 (that is xray-mask), and the public 443 listener needs its own
+# proof. Tests may force the list deterministically via MEDIA_PORTS_BUSY_OVERRIDE.
 media_port_conflicts() {
     local public="$1" out=""
     if [[ -n "${MEDIA_PORTS_BUSY_OVERRIDE:-}" ]]; then
         printf '%s\n' $MEDIA_PORTS_BUSY_OVERRIDE
         return 0
     fi
-    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
-    local mine=0
-    if [[ "$(media_portal_enabled)" == 1 ]]; then
-        media_vhost_ours "$avail" xray-media-portal "${MEDIA_HTTP_PORT}" && mine=1
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+    local enabled="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+    local own8080=0 own8444=0 own443=0
+    local enabled_flag; enabled_flag=$(media_portal_enabled)
+    if [[ "$enabled_flag" == 1 ]]; then
+        media_vhost_ours "$avail/xray-media-portal" xray-media-portal "${MEDIA_HTTP_PORT}" \
+            && own8080=1
+        # 8444 belongs to OUR mask vhost only when that vhost is provably ours
+        # AND its enabled symlink points at it.
+        if [[ "${SECURITY:-tls}" == reality ]]; then
+            local mask_link_tgt=""
+            [[ -L "$enabled/xray-mask" ]] && mask_link_tgt=$(readlink "$enabled/xray-mask" 2>/dev/null)
+            if media_vhost_ours "$avail/xray-mask" xray-mask "${MASK_LOCAL_PORT}" \
+                    && [[ -n "$mask_link_tgt" ]] \
+                    && [[ -e "$mask_link_tgt" && "$mask_link_tgt" -ef "$avail/xray-mask" ]]; then
+                own8444=1
+            fi
+        fi
+        if [[ "$own8080" == 1 && "${SEL_TCP:-0}" != 1 ]] \
+                && grep -q 'listen 443 ssl;' "$avail/xray-media-portal" 2>/dev/null; then
+            own443=1
+        fi
     fi
-    if media_port_listening "${MEDIA_HTTP_PORT:-8080}" && [[ "$mine" != 1 ]]; then
+    if media_port_listening "${MEDIA_HTTP_PORT:-8080}" && [[ "$own8080" != 1 ]]; then
         out="${MEDIA_HTTP_PORT:-8080}"
     fi
     if [[ "${SECURITY:-tls}" == reality ]]; then
-        if media_port_listening "${MASK_LOCAL_PORT:-8444}" && [[ "$mine" != 1 ]]; then
+        if media_port_listening "${MASK_LOCAL_PORT:-8444}" && [[ "$own8444" != 1 ]]; then
             out+="${out:+ }${MASK_LOCAL_PORT:-8444}"
         fi
     fi
-    if [[ "$public" == 1 ]] && media_port_listening 443; then
-        if [[ "$mine" == 1 ]] && grep -q 'listen 443 ssl;' "$avail" 2>/dev/null; then
-            :   # our own public listener
-        else
-            out+="${out:+ }443"
-        fi
+    if [[ "$public" == 1 ]] && media_port_listening 443 && [[ "$own443" != 1 ]]; then
+        out+="${out:+ }443"
     fi
     [[ -n "$out" ]] || return 1
     printf '%s\n' "$out"
@@ -1867,19 +1882,37 @@ JQEOF
         rm -f "$tmp"; core_err "Проверка TLS fallback не прошла — конфигурация не заменена."; return 1
     fi
     chmod 640 "$tmp" 2>/dev/null || true
-    # Carry the ORIGINAL attributes over to the candidate: the xray service
-    # runs as user/group xray and must keep reading config.json after every
-    # enable/disable/reinstall (mode, owner and group are all preserved).
-    local omode="" ouid="" ogid=""
-    omode=$(stat -c '%a' "$f" 2>/dev/null) || omode=""
-    ouid=$(stat -c '%u' "$f" 2>/dev/null) || ouid=""
-    ogid=$(stat -c '%g' "$f" 2>/dev/null) || ogid=""
-    if [[ -n "$ouid" && -n "$ogid" ]]; then
-        chown "$ouid:$ogid" "$tmp" 2>/dev/null \
-            || chown --reference="$f" "$tmp" 2>/dev/null || true
+    # MANDATORY attribute transfer: the xray service runs as user/group xray
+    # and must keep reading config.json after every enable/disable/reinstall.
+    # The original owner, group and mode are captured, applied to the candidate
+    # and VERIFIED with stat; a failure removes the candidate, keeps the
+    # original byte-identical and returns an error (never suppressed).
+    local o_mode="" o_uid="" o_gid="" n_mode="" n_uid="" n_gid=""
+    o_mode=$(stat -c '%a' "$f" 2>/dev/null) || o_mode=""
+    o_uid=$(stat -c '%u' "$f" 2>/dev/null) || o_uid=""
+    o_gid=$(stat -c '%g' "$f" 2>/dev/null) || o_gid=""
+    # Candidate attributes as created (mktemp 0600 + the 640 above).
+    n_uid=$(stat -c '%u' "$tmp" 2>/dev/null) || n_uid=""
+    n_gid=$(stat -c '%g' "$tmp" 2>/dev/null) || n_gid=""
+    n_mode=$(stat -c '%a' "$tmp" 2>/dev/null) || n_mode=""
+    if [[ -n "$o_uid" && -n "$o_gid" ]] && [[ "$n_uid" != "$o_uid" || "$n_gid" != "$o_gid" ]]; then
+        chown "$o_uid:$o_gid" "$tmp" 2>/dev/null \
+            || chown --reference="$f" "$tmp" 2>/dev/null \
+            || { rm -f "$tmp"; core_err "Не удалось сохранить владельца/группу конфигурации — config.json не изменён."; return 1; }
+        n_uid=$(stat -c '%u' "$tmp" 2>/dev/null) || n_uid=""
+        n_gid=$(stat -c '%g' "$tmp" 2>/dev/null) || n_gid=""
     fi
-    if [[ -n "$omode" ]]; then
-        chmod "$omode" "$tmp" 2>/dev/null || chmod --reference="$f" "$tmp" 2>/dev/null || true
+    if [[ -n "$o_mode" && "$n_mode" != "$o_mode" ]]; then
+        chmod "$o_mode" "$tmp" 2>/dev/null \
+            || chmod --reference="$f" "$tmp" 2>/dev/null \
+            || { rm -f "$tmp"; core_err "Не удалось сохранить режим конфигурации — config.json не изменён."; return 1; }
+        n_mode=$(stat -c '%a' "$tmp" 2>/dev/null) || n_mode=""
+    fi
+    if [[ -n "$o_uid" && "$n_uid" != "$o_uid" ]] || [[ -n "$o_gid" && "$n_gid" != "$o_gid" ]] \
+       || [[ -n "$o_mode" && "$n_mode" != "$o_mode" ]]; then
+        rm -f "$tmp"
+        core_err "Атрибуты конфигурации не сохранены ($o_uid:$o_gid $o_mode → $n_uid:$n_gid $n_mode) — config.json не изменён."
+        return 1
     fi
     # Validate the CANDIDATE config before it replaces the active one: a failed
     # xray run -test must not leave a broken config on disk.
@@ -1922,7 +1955,7 @@ mediaportal_apply_tx() {
     local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
     local enabled="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
     site="$avail/xray-media-portal"; link="$enabled/xray-media-portal"
-    mask_site="$avail/xray-mask"
+    mask_site="$avail/xray-mask"; mask_link="$enabled/xray-mask"
     reality=0; [[ "${SECURITY:-tls}" == reality ]] && reality=1
 
     # ── Pre-flight: ownership, ports, foreign dir — ZERO writes ──────────
@@ -1930,6 +1963,9 @@ mediaportal_apply_tx() {
     media_link_ok "$link" "$site" || return 1
     if [[ "$reality" == 1 ]]; then
         media_site_ok "$mask_site" xray-mask "${MASK_LOCAL_PORT}" || return 1
+        # The enabled symlink must point at the managed mask vhost (physical
+        # identity); a foreign link/file/directory refuses before any change.
+        media_link_ok "$mask_link" "$mask_site" || return 1
     fi
     public=0; [[ "${SEL_TCP:-0}" != 1 ]] && public=1
     local busy
@@ -1964,6 +2000,7 @@ mediaportal_apply_tx() {
     # ── MANDATORY snapshots: every cp is verified; a failure aborts BEFORE
     #    the first mutation. Flags are set only after a verified copy. ────
     local S_site=0 S_link=0 S_link_target="" S_mask=0 S_files=0 S_config=0
+    local S_mask_link=0 S_mask_link_target=""
     local old_setting reload_done=0 wrote_files=0 patched=0 failmsg="" snap_fail=""
     old_setting="$(settings_get media_portal 2>/dev/null || echo 0)"
     mp_backup() {
@@ -1979,6 +2016,10 @@ mediaportal_apply_tx() {
         S_link_target="$(readlink "$link" 2>/dev/null || echo '')"
     fi
     if [[ "$reality" == 1 && -f "$mask_site" ]]; then mp_backup "$mask_site" "$tx/mask" S_mask; fi
+    if [[ "$reality" == 1 && ( -L "$mask_link" || -e "$mask_link" ) ]]; then
+        S_mask_link=1
+        S_mask_link_target="$(readlink "$mask_link" 2>/dev/null || echo '')"
+    fi
     if [[ -d "$MEDIA_PORTAL_DIR" ]]; then mp_backup "$MEDIA_PORTAL_DIR" "$tx/portal" S_files; fi
     if [[ -f "${CONFIG_FILE:-/nonexistent}" ]]; then mp_backup "$CONFIG_FILE" "$tx/config.json" S_config; fi
     if [[ -n "$snap_fail" ]]; then
@@ -2019,6 +2060,12 @@ mediaportal_apply_tx() {
             elif [[ -e "$mask_site" || -L "$mask_site" ]]; then
                 rm -f "$mask_site" 2>/dev/null || r=1
             fi
+            # The enabled symlink returns to its prior state (absent stays absent)
+            if [[ "$S_mask_link" == 1 ]]; then
+                ln -sfn "$S_mask_link_target" "$mask_link" 2>/dev/null || r=1
+            elif [[ -L "$mask_link" || -e "$mask_link" ]]; then
+                rm -f "$mask_link" 2>/dev/null || r=1
+            fi
         fi
         # 4. Settings — failure is reported, never suppressed
         settings_set media_portal "$old_setting" 2>/dev/null || r=1
@@ -2046,6 +2093,13 @@ mediaportal_apply_tx() {
         [[ "$step_ok" == 1 ]] && { ln -sfn "$site" "$link" 2>/dev/null || { step_ok=0; failmsg="не удалось создать symlink медиапортала"; }; }
         if [[ "$step_ok" == 1 && "$reality" == 1 ]]; then
             gen_mask_vhost "$domain" "$cert" "$key" 1 > "$mask_site" 2>/dev/null || { step_ok=0; failmsg="не удалось записать REALITY fallback"; }
+            # The REALITY fallback must be ENABLED, not only written: create the
+            # sites-enabled symlink when it is absent (a foreign one was refused
+            # in the pre-flight).
+            if [[ "$step_ok" == 1 && ! -L "$mask_link" && ! -e "$mask_link" ]]; then
+                ln -sfn "$mask_site" "$mask_link" 2>/dev/null \
+                    || { step_ok=0; failmsg="не удалось создать symlink REALITY fallback"; }
+            fi
         fi
         [[ "$step_ok" == 1 ]] && { settings_set media_portal 1 || { step_ok=0; failmsg="не удалось сохранить media_portal в .settings"; }; }
     else
@@ -3918,9 +3972,15 @@ if [[ "$MEDIA_ENABLED" == 1 ]]; then
     MEDIA_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
     MEDIA_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal"
     MASK_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask"
+    MASK_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-mask"
+    # ALL ownership checks (media + mask vhost, BOTH enabled symlinks, portal
+    # directory content, ports) run BEFORE the first portal file is written.
     media_site_ok "$MEDIA_SITE" xray-media-portal "${MEDIA_HTTP_PORT}" || die "$CORE_ERR"
     media_link_ok "$MEDIA_LINK" "$MEDIA_SITE" || die "$CORE_ERR"
-    [[ "$SECURITY" == reality ]] && { media_site_ok "$MASK_SITE" xray-mask "${MASK_LOCAL_PORT}" || die "$CORE_ERR"; }
+    [[ "$SECURITY" == reality ]] && {
+        media_site_ok "$MASK_SITE" xray-mask "${MASK_LOCAL_PORT}" || die "$CORE_ERR"
+        media_link_ok "$MASK_LINK" "$MASK_SITE" || die "$CORE_ERR"
+    }
     MEDIA_PUBLIC_HTTPS=0
     [[ "$SEL_TCP" != 1 ]] && MEDIA_PUBLIC_HTTPS=1
     MEDIA_BUSY=$(media_port_conflicts "$MEDIA_PUBLIC_HTTPS") || MEDIA_BUSY="$MEDIA_BUSY"
@@ -3957,11 +4017,16 @@ if [[ "$MEDIA_ENABLED" == 1 ]]; then
 fi
 
 # Локальный fallback для REALITY: свой домен, свой сертификат, без внешних SNI.
+# Ownership of the mask vhost and its enabled symlink was already verified in
+# the portal pre-flight above (before any file was written); only non-portal
+# installs (no portal selected) reach this block, so the checks run here too.
 if [[ "$SECURITY" == "reality" ]]; then
     MASK_SITE="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask"
     MASK_LINK="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-mask"
-    media_site_ok "$MASK_SITE" xray-mask "${MASK_LOCAL_PORT}" || die "$CORE_ERR"
-    media_link_ok "$MASK_LINK" "$MASK_SITE" || die "$CORE_ERR"
+    if [[ "$MEDIA_ENABLED" != 1 ]]; then
+        media_site_ok "$MASK_SITE" xray-mask "${MASK_LOCAL_PORT}" || die "$CORE_ERR"
+        media_link_ok "$MASK_LINK" "$MASK_SITE" || die "$CORE_ERR"
+    fi
     gen_mask_vhost "$DOMAIN" "$CERT_FILE" "$KEY_FILE" "${MEDIA_ENABLED:-0}" \
         > "$MASK_SITE" \
         || die "Не удалось сформировать локальный fallback."

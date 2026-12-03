@@ -39,11 +39,26 @@ fi
 # check the EXACT paths even after the slice removed its directory (command
 # substitution would lose array side effects; a registry file survives).
 CANARY_REGISTRY="${TMPDIR%/}/xray-unit-registry.$$"
-: > "$CANARY_REGISTRY"
+# Scratch accounting is mandatory: if the registry cannot even be created,
+# the run must not continue — dirs would be created untracked.
+if ! : > "$CANARY_REGISTRY" 2>/dev/null; then
+    printf 'FATAL: cannot create unit scratch registry %s — aborting\n' "$CANARY_REGISTRY" >&2
+    exit 1
+fi
 make_tmp_dir() {
     local d
-    d=$(mktemp -d "${TMPDIR%/}/xray-unit.XXXXXX")
-    printf '%s\n' "$d" >> "$CANARY_REGISTRY"
+    d=$(mktemp -d "${TMPDIR%/}/xray-unit.XXXXXX") || {
+        printf 'FATAL: cannot create unit scratch under %s\n' "${TMPDIR:-}" >&2
+        return 1
+    }
+    # Registration must succeed before the path is handed out. On failure the
+    # fresh scratch is deleted immediately and the caller gets an error
+    # (empty stdout, rc 1) — never a successfully-registered-looking path.
+    if ! printf '%s\n' "$d" >> "$CANARY_REGISTRY" 2>/dev/null; then
+        rm -rf "$d" 2>/dev/null
+        printf 'FATAL: cannot register unit scratch %s (registry write failed); fresh dir removed\n' "$d" >&2
+        return 1
+    fi
     printf '%s' "$d"
 }
 tmp_dir() { make_tmp_dir; }
@@ -53,21 +68,29 @@ tmp_dir() { make_tmp_dir; }
 # registered xray-unit.* directories (e.g. the canary_selftest parent, whose
 # registry entry keeps the EXACT original path for the leak scan and is only
 # removed afterwards). Idempotent: repeated calls are no-ops. A registered
-# path is removed ONLY when its parent directory is exactly this run's TMPDIR
-# and its basename matches xray-unit.* — arbitrary registry entries are never
-# deleted. The trap must not swallow the suite's real exit status, so it never
-# calls exit and always returns 0.
+# path is removed ONLY when its parent directory is IDENTICAL to this run's
+# TMPDIR (device+inode via -ef, so /tmp, /tmp/, /tmp/// and /tmp/./ variants
+# all match, and paths outside TMPDIR never match) and its basename matches
+# xray-unit.*. A registered symlink is removed with rm -f — the link itself,
+# never its target. Arbitrary registry entries are never deleted. The trap
+# must not swallow the suite's real exit status, so it never calls exit and
+# always returns 0.
 cleanup_unit_artifacts() {
     local tmpbase="${TMPDIR%/}" d parent base
     rm -f "${CANARY_BEFORE:-}" "${CANARY_AFTER:-}" 2>/dev/null
-    if [[ -n "${CANARY_REGISTRY:-}" && -f "$CANARY_REGISTRY" ]]; then
+    if [[ -n "${CANARY_REGISTRY:-}" && -e "$CANARY_REGISTRY" ]]; then
         while IFS= read -r d; do
             [[ -n "$d" ]] || continue
             parent=$(dirname "$d"); base=$(basename "$d")
-            [[ "$parent" == "$tmpbase" && "$base" == xray-unit.* ]] || continue
-            rm -rf "$d" 2>/dev/null
-        done < "$CANARY_REGISTRY"
-        rm -f "$CANARY_REGISTRY" 2>/dev/null
+            if [[ "$base" == xray-unit.* && -e "$parent" && "$parent" -ef "$tmpbase" ]]; then
+                if [[ -L "$d" ]]; then
+                    rm -f "$d" 2>/dev/null        # link only, never the target
+                else
+                    rm -rf "$d" 2>/dev/null
+                fi
+            fi
+        done < "$CANARY_REGISTRY" 2>/dev/null
+        rm -f "$CANARY_REGISTRY" 2>/dev/null || rm -rf "$CANARY_REGISTRY" 2>/dev/null
     fi
     return 0
 }

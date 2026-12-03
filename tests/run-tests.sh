@@ -3249,6 +3249,37 @@ printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:8444 0.0.0.0:*
 out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
 [[ "$rc" != 0 ]] && printf '%s\n' "$out" > /tmp/guard-case1.txt
 assert_eq "guard: own mask listener allows REALITY reinstall" "0" "$rc"
+# (1a) P1 FIRST enable: media_portal=0, but our mask vhost + its enabled
+#      symlink already exist and the mask already listens on 8444 (it has
+#      been running since the REALITY install). Ownership of 8444 is proven
+#      independently of media_portal_enabled → the first enable must pass.
+reset_guard
+: > "$stub/ssports"
+printf '# managed by xray-subscription (xray-mask)\nserver { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
+ln -s "$d/avail/xray-mask" "$d/enabled/xray-mask"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+assert_eq "guard: first-enable fixture state" "0" "$(settings_get media_portal)"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+[[ "$rc" != 0 ]] && printf '%s\\n' "$out" > /tmp/guard-case1a.txt
+assert_eq "guard: first enable with own listening mask allowed" "0" "$rc"
+assert_contains "guard: first enable applied" 'mediaportal applied: enabled' "$out"
+# Negative control: same fixture but FOREIGN mask vhost → 8444 unproven.
+reset_guard
+printf 'server { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
+ln -s "$d/avail/xray-mask" "$d/enabled/xray-mask"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+assert_false "guard: first enable with foreign mask refuses" "$rc"
+# A foreign mask vhost is cut off even earlier — at vhost ownership — and
+# must never be accepted as 8444 ownership.
+assert_contains "guard: foreign mask first enable named" 'xray-mask' "$out"
+# Negative control 2: our mask vhost but enabled symlink MISSING → 8444 unproven.
+reset_guard
+printf '# managed by xray-subscription (xray-mask)\nserver { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+assert_false "guard: first enable without mask symlink refuses" "$rc"
+assert_contains "guard: missing symlink first enable names 8444" '8444' "$out"
 # (2) REALITY + foreign listener on 8444 → refuse with 8444 named.
 reset_guard
 printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"

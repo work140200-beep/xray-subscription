@@ -1486,20 +1486,23 @@ media_port_conflicts() {
     local enabled="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
     local own8080=0 own8444=0 own443=0
     local enabled_flag; enabled_flag=$(media_portal_enabled)
+    # 8444 belongs to OUR mask vhost independent of media_portal_enabled:
+    # on the FIRST enable the state flag is still 0 while the REALITY mask
+    # vhost and its enabled symlink already exist (the mask has been
+    # listening since installation). Proof requires BOTH the managed vhost
+    # and a physically identical enabled symlink.
+    if [[ "${SECURITY:-tls}" == reality ]]; then
+        local mask_link_tgt=""
+        [[ -L "$enabled/xray-mask" ]] && mask_link_tgt=$(readlink "$enabled/xray-mask" 2>/dev/null)
+        if media_vhost_ours "$avail/xray-mask" xray-mask "${MASK_LOCAL_PORT}" \
+                && [[ -n "$mask_link_tgt" ]] \
+                && [[ -e "$mask_link_tgt" && "$mask_link_tgt" -ef "$avail/xray-mask" ]]; then
+            own8444=1
+        fi
+    fi
     if [[ "$enabled_flag" == 1 ]]; then
         media_vhost_ours "$avail/xray-media-portal" xray-media-portal "${MEDIA_HTTP_PORT}" \
             && own8080=1
-        # 8444 belongs to OUR mask vhost only when that vhost is provably ours
-        # AND its enabled symlink points at it.
-        if [[ "${SECURITY:-tls}" == reality ]]; then
-            local mask_link_tgt=""
-            [[ -L "$enabled/xray-mask" ]] && mask_link_tgt=$(readlink "$enabled/xray-mask" 2>/dev/null)
-            if media_vhost_ours "$avail/xray-mask" xray-mask "${MASK_LOCAL_PORT}" \
-                    && [[ -n "$mask_link_tgt" ]] \
-                    && [[ -e "$mask_link_tgt" && "$mask_link_tgt" -ef "$avail/xray-mask" ]]; then
-                own8444=1
-            fi
-        fi
         if [[ "$own8080" == 1 && "${SEL_TCP:-0}" != 1 ]] \
                 && grep -q 'listen 443 ssl;' "$avail/xray-media-portal" 2>/dev/null; then
             own443=1

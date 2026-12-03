@@ -921,6 +921,132 @@ done
 sd_last_snap() {
     grep -E '^(RELOAD id=|acme=|site=)' "$SD_LOG" 2>/dev/null | tail -3 | tr '\n' ' '
 }
+# ── Media Portal review: xrayctl-level guards (P1) and existing-webroot (P2) ─
+printf '\n=== media ctl guards (foreign objects, rollback, ports, webroot) ===\n'
+export MSYS=winsymlinks:nativestrict
+# Stubs with controllable failures (same guarantees as the unit slice).
+cat > "$STUB_M/systemctl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SYSLOG"
+if [ "\$1" = reload ] && [ "\$2" = nginx ] && [ "\${RELOAD_FAIL:-0}" = 1 ]; then exit 1; fi
+exit 0
+EOF
+cat > "$STUB_M/nginx" <<EOF
+#!/bin/bash
+printf 'nginx %s\n' "\$*" >> "$SYSLOG"
+[ "\$1" = -t ] && [ "\${NGINX_TEST_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF
+cat > "$STUB_M/xray" <<EOF
+#!/bin/bash
+printf 'xray %s\n' "\$*" >> "$SYSLOG"
+exit 0
+EOF
+chmod +x "$STUB_M"/*
+# Clean starting state: disabled portal, no managed objects.
+out=$(run_ctl_media mediaportal disable 2>&1)
+: > "$SYSLOG"
+
+# A. Foreign regular file at sites-available: refused before any write.
+printf 'foreign-not-ours\n' > "$MEDIA_AVAIL/xray-media-portal"
+out=$(run_ctl_media mediaportal enable); assert_false "ctl guard: foreign vhost refused by xrayctl" "$?"
+assert_contains "ctl guard: foreign path named" 'xray-media-portal' "$out"
+assert_eq "ctl guard: foreign vhost byte-identical" "foreign-not-ours" "$(cat "$MEDIA_AVAIL/xray-media-portal")"
+assert_eq "ctl guard: no enabled symlink for foreign file" "absent" \
+  "$([[ -e "$MEDIA_ENABLED_LINKS/xray-media-portal" ]] && echo present || echo absent)"
+rm -f "$MEDIA_AVAIL/xray-media-portal"
+
+# B. Foreign symlink at the enabled path: refused, target untouched.
+printf 'server {}\n' > "$MEDIA_AVAIL/other-vhost"
+ln -sfn "$MEDIA_AVAIL/other-vhost" "$MEDIA_ENABLED_LINKS/xray-media-portal"
+out=$(run_ctl_media mediaportal enable); assert_false "ctl guard: foreign symlink refused" "$?"
+assert_true "ctl guard: foreign symlink target intact" \
+  "$([[ "$(readlink "$MEDIA_ENABLED_LINKS/xray-media-portal")" -ef "$MEDIA_AVAIL/other-vhost" ]] && echo 0 || echo 1)"
+assert_eq "ctl guard: foreign symlink content intact" "server {}" "$(cat "$MEDIA_AVAIL/other-vhost")"
+rm -f "$MEDIA_ENABLED_LINKS/xray-media-portal" "$MEDIA_AVAIL/other-vhost"
+
+# C. Busy ports refuse before the first write (deterministic override).
+out=$(MEDIA_PORTS_BUSY_OVERRIDE="8080 443" run_ctl_media mediaportal enable)
+assert_false "ctl guard: busy ports refuse" "$?"
+assert_contains "ctl guard: busy port 8080 named" '8080' "$out"
+assert_eq "ctl guard: nothing written on port conflict" "absent" \
+  "$([[ -f "$MEDIA_AVAIL/xray-media-portal" ]] && echo present || echo absent)"
+unset MEDIA_PORTS_BUSY_OVERRIDE
+
+# D. nginx -t failure through xrayctl → full rollback.
+out=$(run_ctl_media mediaportal enable)
+assert_contains "ctl guard: baseline re-enable" 'mediaportal applied: enabled' "$out"
+prior_vhost=$(cat "$MEDIA_AVAIL/xray-media-portal")
+out=$(NGINX_TEST_FAIL=1 run_ctl_media mediaportal enable)
+assert_false "ctl guard: nginx -t failure refuses" "$?"
+assert_contains "ctl guard: nginx -t error named" 'nginx -t' "$out"
+assert_contains "ctl guard: rollback reported" 'откачены' "$out"
+assert_eq "ctl guard: vhost restored" "$prior_vhost" "$(cat "$MEDIA_AVAIL/xray-media-portal")"
+assert_true "ctl guard: symlink kept and points at the vhost" \
+  "$([[ "$(readlink "$MEDIA_ENABLED_LINKS/xray-media-portal")" -ef "$MEDIA_AVAIL/xray-media-portal" ]] && echo 0 || echo 1)"
+
+# E. existing-webroot (Apache) with NO nginx binary: setdomain succeeds and
+#    touches no nginx/systemctl-nginx at all; foreign configs unchanged.
+printf 'server { listen 8080; }\n' > "$MEDIA_AVAIL/apache-site.conf"
+cp -a "$MEDIA_AVAIL/apache-site.conf" "$SCRATCH/apache-site.copy"
+printf 'foreign-vhost\n' > "$MEDIA_AVAIL/xray-media-portal"
+cp -a "$MEDIA_AVAIL/xray-media-portal" "$SCRATCH/foreign-vhost.copy"
+WEBSTUB="$SCRATCH/web-stub"; WEBLE="$SCRATCH/web-le/live"; WEBWR="$WEB"
+mkdir -p "$WEBSTUB" "$WEBLE/new.example.com" "$WEBWR/.well-known/acme-challenge"
+cat > "$WEBSTUB/systemctl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SYSLOG"
+exit 0
+EOF
+cat > "$WEBSTUB/apache2" <<EOF
+#!/bin/bash
+printf 'apache %s\n' "\$*" >> "$SYSLOG"
+exit 0
+EOF
+cat > "$WEBSTUB/certbot" <<EOF
+#!/bin/bash
+printf 'certbot %s\\n' "\$*" >> "$SYSLOG"
+printf 'CERT\\n' > "$WEBLE/new.example.com/fullchain.pem"
+printf 'KEY\\n' > "$WEBLE/new.example.com/privkey.pem"
+exit 0
+EOF
+# curl stub emulating Apache serving the ACME challenge from the webroot.
+cat > "$WEBSTUB/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$SYSLOG"
+url=\$(printf '%s\\n' "\$@" | grep -o 'http://[^ ]*' | tail -1)
+case "\$url" in
+  *acme-challenge*)
+    rel=\${url##*/}
+    cat "$WEBWR/.well-known/acme-challenge/\$rel" 2>/dev/null || exit 7
+    exit 0 ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "$WEBSTUB"/*
+: > "$SYSLOG"
+run_ctl_web() {
+  PATH="$(shell_path "$WEBSTUB"):$P02PATH:$PATH" TMPDIR="$SCRATCH" \
+  MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
+  NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
+  LE_LIVE="$WEBLE" bash "$BIN/xrayctl" "$@" 2>&1
+}
+out=$(PATH="$(shell_path "$WEBSTUB"):$P02PATH:$PATH" command -v nginx 2>/dev/null || echo notfound)
+assert_eq "ctl guard: no nginx binary in web-root PATH" "notfound" "$out"
+sed -i "s/^acme_mode: .*/acme_mode: existing-webroot/" "$SETTINGS_FILE"
+sd_out=$(printf 'new.example.com\n' | run_ctl_web setdomain 2>&1); sd_rc=$?
+assert_eq "ctl guard: existing-webroot setdomain rc" "0" "$sd_rc"
+assert_contains "ctl guard: domain updated" 'Домен обновлён' "$sd_out"
+assert_contains "ctl guard: certbot ran with a webroot" "certbot" "$(cat "$SYSLOG")"
+assert_eq "ctl guard: no nginx calls in existing-webroot" "0" \
+  "$(awk '/nginx/{n++} END{print n+0}' "$SYSLOG")"
+assert_eq "ctl guard: foreign vhost in sites-available untouched" \
+  "$(cat "$SCRATCH/foreign-vhost.copy")" "$(cat "$MEDIA_AVAIL/xray-media-portal")"
+cmp -s "$SCRATCH/apache-site.copy" "$MEDIA_AVAIL/apache-site.conf" \
+  && ok "ctl guard: apache config byte-identical" || bad "ctl guard: apache config byte-identical" "changed"
+assert_eq "ctl guard: managed ACME vhost not written in webroot mode" "absent" \
+  "$([[ -e "$MEDIA_AVAIL/xray-acme" ]] && echo present || echo absent)"
+rm -f "$SCRATCH/apache-site.copy" "$SCRATCH/foreign-vhost.copy"
 printf '\n=== setdomain with Media Portal ===\n'
 SD_STUB="$SCRATCH/setdomain-stub"; SD_LOG="$SCRATCH/setdomain-syscall.log"
 SD_AVAIL="$SCRATCH/nginx/sd-available"; SD_ENABLED="$SCRATCH/nginx/sd-enabled"

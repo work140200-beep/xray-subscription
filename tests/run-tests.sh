@@ -2762,10 +2762,230 @@ slice_media_portal() {
     assert_not_contains "media: disable never stops hysteria" 'systemctl stop hysteria-server' "$inst"
     rm -rf "$d"
 }
+# ─────────────────── SLICE 51: Media Portal P1/P2 guards ─────────────────────
+# Foreign-object protection (nothing pre-existing is ever overwritten),
+# port gates before the first write, and full transactional rollback.
+slice_media_guard() {
+    hdr "SLICE 51 — foreign vhost protection, port gates, transactional rollback"
+    local d; d=$(tmp_dir)
+    local stub="$d/stub" log="$d/syscall.log" cfg="$d/config.json"
+    local settings="$d/.settings" users="$d/users.json"
+    # MSYS: without nativestrict ln -sfn silently COPIES and every -L/readlink
+    # assertion below (and the product's symlink ownership checks) is moot.
+    local msys_was="${MSYS:-}"
+    export MSYS=winsymlinks:nativestrict
+    mkdir -p "$stub" "$d/avail" "$d/enabled" "$d/live/vpn.example.com"
+    : > "$log"
+    cat > "$stub/systemctl" <<EOF2
+#!/bin/bash
+printf '%s\n' "\$*" >> "$log"
+case "\$1 \$2 \$3" in
+  "is-active --quiet nginx") [ "\$(cat "$stub/nginx.state" 2>/dev/null)" = active ] || exit 1 ;;
+esac
+if [ "\$1" = reload ] && [ "\$2" = nginx ] && [ "\${RELOAD_FAIL:-0}" = 1 ]; then exit 1; fi
+exit 0
+EOF2
+    cat > "$stub/nginx" <<EOF2
+#!/bin/bash
+printf 'nginx %s\n' "\$*" >> "$log"
+[ "\$1" = -t ] && [ "\${NGINX_TEST_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF2
+    cat > "$stub/xray" <<EOF2
+#!/bin/bash
+printf 'xray %s\n' "\$*" >> "$log"
+[ "\$1" = run ] && [ "\${XRAY_TEST_FAIL:-0}" = 1 ] && exit 1
+exit 0
+EOF2
+    chmod +x "$stub"/*
+    printf 'active\n' > "$stub/nginx.state"
+    local sp; sp=$(shell_path "$stub")
+    export PATH="$sp:$PATH" CONFIG_FILE="$cfg" USERS_FILE="$users" SETTINGS_FILE="$settings" \
+        MEDIA_PORTAL_DIR="$d/portal-dir" MEDIA_HTTP_PORT=8080 MASK_LOCAL_PORT=8444 \
+        NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enabled"
+    mkdir -p "$MEDIA_PORTAL_DIR"
+    printf 'x\n' > "$users"
+
+    reset_guard() {
+        rm -rf "$d/avail" "$d/enabled" "$MEDIA_PORTAL_DIR"
+        mkdir -p "$d/avail" "$d/enabled" "$MEDIA_PORTAL_DIR"
+        printf '{"inbounds":[{"protocol":"vless","streamSettings":{"network":"tcp","security":"tls"},"tag":"vless-tcp","settings":{"clients":[]}}]}\n' > "$cfg"
+        printf 'domain: vpn.example.com\nmedia_portal: 0\nsel_tcp: 1\nsel_xhttp: 0\nsel_hy2: 0\nsecurity: tls\nacme_mode: own-nginx\n' > "$settings"
+        : > "$log"
+        export RELOAD_FAIL=0 NGINX_TEST_FAIL=0 XRAY_TEST_FAIL=0
+        unset MEDIA_PORTS_BUSY_OVERRIDE
+    }
+
+    # 0. Baseline: enable succeeds and marks its own vhost.
+    reset_guard
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_eq "guard: baseline enable rc" "0" "$rc"
+    assert_contains "guard: enable message" 'mediaportal applied: enabled' "$out"
+    grep -q '^# managed by xray-subscription (xray-media-portal)$' "$d/avail/xray-media-portal" \
+        && ok "guard: vhost carries ownership marker" || bad "guard: vhost carries ownership marker" "marker missing"
+    assert_eq "guard: settings store flag" "1" "$(settings_get media_portal)"
+
+    # 1. Foreign REGULAR FILE at sites-available is never overwritten.
+    reset_guard
+    printf 'server { listen 80; }\n' > "$d/avail/xray-media-portal"
+    cp -a "$d/avail/xray-media-portal" "$d/foreign-site.copy"
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: foreign regular vhost refused" "$rc"
+    assert_contains "guard: names the foreign path" "$d/avail/xray-media-portal" "$out"
+    cmp -s "$d/avail/xray-media-portal" "$d/foreign-site.copy" \
+        && ok "guard: foreign file byte-identical" || bad "guard: foreign file byte-identical" "content changed"
+    [[ -e "$d/enabled/xray-media-portal" ]] && bad "guard: no symlink for foreign file" "link created" \
+        || ok "guard: no symlink for foreign file"
+    assert_eq "guard: settings untouched" "0" "$(settings_get media_portal)"
+    assert_not_contains "guard: xray config untouched" 'fallbacks' "$(cat "$cfg")"
+
+    # 2. Foreign REGULAR FILE at sites-enabled is never replaced by a symlink.
+    reset_guard
+    printf 'MINE\n' > "$d/enabled/xray-media-portal"
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: foreign enabled regular file refused" "$rc"
+    assert_contains "guard: names the foreign enabled path" "$d/enabled/xray-media-portal" "$out"
+    assert_eq "guard: foreign enabled file content kept" "MINE" "$(cat "$d/enabled/xray-media-portal")"
+
+    # 3. Foreign SYMLINK at the vhost path: link and target untouched.
+    reset_guard
+    printf 'server { listen 80; }\n' > "$d/other-vhost"
+    ln -s "$d/other-vhost" "$d/avail/xray-media-portal"
+    local foreign_stored; foreign_stored=$(readlink "$d/avail/xray-media-portal")
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: foreign symlink at vhost refused" "$rc"
+    assert_contains "guard: foreign symlink named" "$d/avail/xray-media-portal" "$out"
+    assert_eq "guard: foreign symlink intact" "$foreign_stored" "$(readlink "$d/avail/xray-media-portal")"
+    assert_true "guard: foreign symlink still points at its target" \
+        "$([[ "$(readlink "$d/avail/xray-media-portal")" -ef "$d/other-vhost" ]] && echo 0 || echo 1)"
+    assert_eq "guard: foreign symlink target intact" "server { listen 80; }" "$(cat "$d/other-vhost")"
+
+    # 4. Foreign xray-mask conflict (REALITY) refused before ANY write.
+    reset_guard
+    printf 'server { listen 8444; }\n' > "$d/avail/xray-mask"
+    cp -a "$d/avail/xray-mask" "$d/foreign-mask.copy"
+    out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: foreign mask vhost refused" "$rc"
+    assert_contains "guard: mask conflict path named" "$d/avail/xray-mask" "$out"
+    cmp -s "$d/avail/xray-mask" "$d/foreign-mask.copy" \
+        && ok "guard: foreign mask untouched" || bad "guard: foreign mask untouched" "changed"
+    [[ -e "$d/avail/xray-media-portal" ]] && bad "guard: nothing written before mask check" "site exists" \
+        || ok "guard: nothing written before mask check"
+
+    # 5. Disable never deletes foreign content in MEDIA_PORTAL_DIR.
+    reset_guard
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: pre-enable" "rc=$?"
+    printf 'FOREIGN-KEEP\n' > "$MEDIA_PORTAL_DIR/movie.mkv"
+    out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
+    assert_eq "guard: disable rc with foreign content" "0" "$rc"
+    assert_eq "guard: foreign file kept" "FOREIGN-KEEP" "$(cat "$MEDIA_PORTAL_DIR/movie.mkv" 2>/dev/null)"
+    [[ -f "$MEDIA_PORTAL_DIR/index.html" ]] && bad "guard: own files removed" "index.html kept" \
+        || ok "guard: own files removed"
+    assert_contains "guard: foreign preservation reported" 'чужие файлы' "$out"
+
+    # 6. nginx -t failure during enable → full rollback.
+    reset_guard
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for rollback" "rc=$?"
+    prior_site=$(cat "$d/avail/xray-media-portal")
+    export NGINX_TEST_FAIL=1; : > "$log"
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: nginx -t failure refuses" "$rc"
+    assert_contains "guard: nginx -t error named" 'nginx -t' "$out"
+    assert_contains "guard: rollback reported" 'откачены' "$out"
+    assert_eq "guard: vhost restored byte-identical" "$prior_site" "$(cat "$d/avail/xray-media-portal")"
+    assert_true "guard: symlink target restored" \
+        "$([[ "$(readlink "$d/enabled/xray-media-portal")" -ef "$d/avail/xray-media-portal" ]] && echo 0 || echo 1)"
+    assert_eq "guard: settings restored" "1" "$(settings_get media_portal)"
+
+    # 7. Nginx reload failure during enable → full rollback.
+    reset_guard
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for reload rollback" "rc=$?"
+    prior_site=$(cat "$d/avail/xray-media-portal")
+    export RELOAD_FAIL=1; : > "$log"
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: reload failure refuses" "$rc"
+    assert_contains "guard: reload error named" 'перезагрузить nginx' "$out"
+    assert_eq "guard: vhost restored after reload failure" "$prior_site" "$(cat "$d/avail/xray-media-portal")"
+    assert_eq "guard: settings restored after reload failure" "1" "$(settings_get media_portal)"
+    assert_eq "guard: fallback kept in config after reload failure" "1" \
+        "$(grep -c 'fallbacks' "$cfg")"
+
+    # 8. xray run -test failure keeps the ACTIVE config untouched on disk.
+    reset_guard
+    prior_cfg=$(cat "$cfg")
+    export XRAY_TEST_FAIL=1
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: xray test failure refuses" "$rc"
+    assert_eq "guard: config.json unchanged after failed run -test" "$prior_cfg" "$(cat "$cfg")"
+
+    # 9. settings write failure → refusal + rollback, error not suppressed.
+    # settings_set() writes temp+mv, so a read-only file is not enough — the
+    # settings parent is made unwritable (mv fails there).
+    reset_guard
+    printf 'x\n' > "$d/settings-blocker"
+    local real_settings="$SETTINGS_FILE"
+    out=$(SETTINGS_FILE="$d/settings-blocker/.settings" SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    export SETTINGS_FILE="$real_settings"
+    assert_false "guard: settings write failure refuses" "$rc"
+    assert_contains "guard: settings failure named" '.settings' "$out"
+    [[ "$out" == *"откачены"* || "$out" == *"вручную"* ]] \
+        && ok "guard: settings rollback reported" || bad "guard: settings rollback reported" "$out"
+    [[ -e "$d/avail/xray-media-portal" ]] && bad "guard: vhost rolled back on settings failure" "vhost left" \
+        || ok "guard: vhost rolled back on settings failure"
+
+    # 10. Disable failure (reload) leaves the portal fully ENABLED, not partial.
+    reset_guard
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1 || bad "guard: enable before disable-failure" "rc=$?"
+    prior_cfg=$(cat "$cfg")
+    export RELOAD_FAIL=1
+    out=$(SECURITY=tls mediaportal_disable 2>&1); rc=$?
+    assert_false "guard: disable failure refuses" "$rc"
+    [[ -f "$d/avail/xray-media-portal" ]] && ok "guard: vhost kept after failed disable" \
+        || bad "guard: vhost kept after failed disable" "vhost deleted"
+    [[ -L "$d/enabled/xray-media-portal" ]] && \
+        [[ "$(readlink "$d/enabled/xray-media-portal")" -ef "$d/avail/xray-media-portal" ]] \
+        && ok "guard: symlink kept after failed disable" \
+        || bad "guard: symlink kept after failed disable" "symlink deleted or repointed"
+    assert_eq "guard: settings say enabled after failed disable" "1" "$(settings_get media_portal)"
+    assert_eq "guard: config fallback kept after failed disable" "$prior_cfg" "$(cat "$cfg")"
+
+    # 11. Repeated enable/reinstall leaves NO media-tx.* transaction dirs.
+    reset_guard
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1
+    SECURITY=tls mediaportal_reinstall >/dev/null 2>&1
+    SECURITY=tls mediaportal_enable >/dev/null 2>&1
+    assert_eq "guard: no media-tx leftovers" "0" \
+        "$(find "$TMPDIR" -maxdepth 1 -name 'media-tx.*' 2>/dev/null | wc -l | tr -d ' ')"
+
+    # 12. Port gate: busy ports refuse before any write.
+    reset_guard
+    export MEDIA_PORTS_BUSY_OVERRIDE="8080 443"
+    out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: busy ports refuse" "$rc"
+    assert_contains "guard: busy port 8080 named" '8080' "$out"
+    assert_contains "guard: busy port 443 named" '443' "$out"
+    [[ -e "$d/avail/xray-media-portal" ]] && bad "guard: nothing written on port conflict" "vhost exists" \
+        || ok "guard: nothing written on port conflict"
+    assert_eq "guard: settings untouched on port conflict" "0" "$(settings_get media_portal)"
+
+    # 13. Port gate with TCP inbound owning 443: 8444 (REALITY) checked, not 443.
+    reset_guard
+    out=$(SECURITY=tls MEDIA_PORTS_BUSY_OVERRIDE="8444" mediaportal_enable 2>&1); rc=$?
+    assert_false "guard: busy 8444 refuses" "$rc"
+    assert_contains "guard: 8444 named" '8444' "$out"
+
+    rm -f "$d"/*.copy "$d/other-vhost"
+    rm -rf "$d"
+    if [[ -n "$msys_was" ]]; then export MSYS="$msys_was"; else unset MSYS; fi
+}
 # ─────────────────── SLICE 50: Media Portal second review fixes ─────────────
 slice_media_review2() {
     hdr "SLICE 50 — settings reload, Nginx control, renewal, domain change"
     local d; d=$(tmp_dir)
+    # MSYS: without nativestrict ln -sfn silently copies and the
+    # enabled-path ownership checks below become meaningless.
+    local msys_was="${MSYS:-}"
+    export MSYS=winsymlinks:nativestrict
     local stub="$d/stub" log="$d/syscall.log" cfg="$d/config.json"
     local settings="$d/.settings" users="$d/users.json" site="$d/site"
     mkdir -p "$stub" "$site" "$d/live/vpn.example.com" "$d/tls"
@@ -2911,6 +3131,8 @@ EOF2
     assert_not_contains "review2: free port is not subscription port" '9443' "$free_port"
     assert_not_contains "review2: free port is not busy 8443" '8443' "$free_port"
     assert_contains "review2: free port is 10443" '10443' "$free_port"
+    if [[ -n "$msys_was" ]]; then export MSYS="$msys_was"; else unset MSYS; fi
+    rm -rf "$d"
     rm -rf "$d"
 }
 case "$SLICE" in
@@ -2964,6 +3186,7 @@ case "$SLICE" in
     v8menu)   slice_v8_main_menu ;;
     v8hy2)    slice_v8_hy2_cascade ;;
     media)    slice_media_portal ;;
+    mediaguard) slice_media_guard ;;
     review2)  slice_media_review2 ;;
     *) echo "unknown slice: $SLICE" >&2; exit 2 ;;
 esac

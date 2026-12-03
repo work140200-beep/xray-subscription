@@ -1262,8 +1262,13 @@ suggest_free_port() {
 # ── Home Media Portal: Nginx vhosts and safe management ──────────────────────
 # Local fallback listener (plain HTTP) and optional public HTTPS listener.
 # Public 443 is added only when no VLESS TCP inbound owns it.
+# Every managed vhost carries an explicit marker. Ownership of an EXISTING
+# path is proven (marker or legacy generation signature), never assumed: a
+# file/symlink/directory that belongs to somebody else is never overwritten,
+# replaced or removed — the operation refuses BEFORE the first write.
 gen_media_vhost() {
     local domain="$1" cert="$2" key="$3" public="${4:-0}"
+    printf '# managed by xray-subscription (xray-media-portal)\n'
     cat <<NGINX_EOF
 server {
     listen 127.0.0.1:${MEDIA_HTTP_PORT};
@@ -1291,6 +1296,7 @@ NGINX_EOF
 # REALITY target on 127.0.0.1:8444 — serves the portal instead of the old "ok".
 gen_mask_vhost() {
     local domain="$1" cert="$2" key="$3" media="${4:-0}"
+    printf '# managed by xray-subscription (xray-mask)\n'
     cat <<NGINX_EOF
 server {
     listen 127.0.0.1:${MASK_LOCAL_PORT} ssl;
@@ -1325,6 +1331,130 @@ mediaportal_status() {
     printf 'dir=%s index=%s\n' "$dir" "$([[ -f "$dir/index.html" ]] && echo present || echo missing)"
     printf 'vhost_link=%s\n' "$([[ -L "$link" ]] && echo present || echo missing)"
     printf 'local_http_port=%s\n' "$MEDIA_HTTP_PORT"
+}
+
+# ── Ownership of pre-existing paths (P1) ─────────────────────────────────────
+# Only objects PROVABLY written by this project may be updated. A marker
+# header proves current files; legacy installs (pre-marker) are proven by the
+# generation signature (our exact listener + our root). Anything else — a
+# foreign regular file, directory or symlink — refuses the operation before
+# any write happens.
+media_vhost_ours() {
+    local path="$1" name="$2" port="$3"
+    [[ -f "$path" ]] || return 1
+    grep -q "^# managed by xray-subscription ($name)$" "$path" 2>/dev/null && return 0
+    grep -q "listen 127.0.0.1:${port}" "$path" 2>/dev/null \
+        && grep -q "root ${MEDIA_PORTAL_DIR};" "$path" 2>/dev/null
+}
+
+media_site_ok() {
+    local path="$1" name="$2" port="$3"
+    if [[ -L "$path" ]]; then
+        core_err "$path — symlink; управляемый vhost создаётся обычным файлом, чужая ссылка не трогается."; return 1
+    fi
+    [[ -e "$path" ]] || return 0
+    if [[ -d "$path" ]]; then
+        core_err "$path — каталог, а не файл vhost — операция прервана до изменений."; return 1
+    fi
+    if media_vhost_ours "$path" "$name" "$port"; then return 0; fi
+    core_err "$path уже существует и не принадлежит проекту — операция прервана до изменений."; return 1
+}
+
+# Symlinks on MSYS normalize stored targets (/tmp vs C:/... mixed form):
+# the ownership check below compares physical identity, not literal strings.
+media_link_ok() {
+    local link="$1" target="$2"
+    { [[ -e "$link" || -L "$link" ]]; } || return 0
+    if [[ ! -L "$link" ]]; then
+        core_err "$link существует и не является symlink — операция прервана до изменений."; return 1
+    fi
+    local cur; cur=$(readlink "$link" 2>/dev/null) || cur=""
+    if [[ -z "$cur" ]]; then
+        core_err "$link — нечитаемый symlink — операция прервана до изменений."; return 1
+    fi
+    # Literal strings differ across path notations (MSYS normalizes stored
+    # targets); physical identity (-ef) is the reliable comparison.
+    if [[ "$cur" != "$target" ]] && { [[ ! -e "$cur" ]] || [[ ! "$cur" -ef "$target" ]]; }; then
+        core_err "$link ведёт на $cur (чужая ссылка) — операция прервана до изменений."; return 1
+    fi
+    return 0
+}
+
+# Files the portal owns inside MEDIA_PORTAL_DIR (everything else is foreign).
+media_portal_file_manifest() {
+    printf '%s\n' index.html styles.css app.js \
+        assets/poster-neon.svg assets/poster-mountain.svg assets/poster-orbit.svg \
+        assets/poster-signal.svg assets/poster-green.svg assets/poster-drive.svg
+}
+
+media_dir_foreign() {
+    local dir="$1" f rel
+    [[ -d "$dir" ]] || return 0
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        rel="${f#"$dir"/}"
+        [[ "$rel" == "assets" ]] && continue
+        media_portal_file_manifest | grep -qxF "$rel" || printf '%s\n' "$rel"
+    done < <(find "$dir" -mindepth 1 2>/dev/null | LC_ALL=C sort)
+}
+
+media_portal_remove_owned_files() {
+    local dir="$1" rel rc=0
+    [[ -d "$dir" ]] || return 0
+    while IFS= read -r rel; do
+        [[ -f "$dir/$rel" ]] || continue
+        rm -f "$dir/$rel" 2>/dev/null || rc=1
+    done < <(media_portal_file_manifest)
+    [[ -d "$dir/assets" ]] && { rmdir "$dir/assets" 2>/dev/null || rc=1; }
+    return "$rc"
+}
+
+# ── Port availability (P2): checked BEFORE any system change ──────────────────
+media_port_listening() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -H -lnt 2>/dev/null | grep -q ":${port} " && return 0
+    fi
+    if command -v netstat >/dev/null 2>&1; then
+        netstat -lnt 2>/dev/null | grep -q ":${port} " && return 0
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+# Prints the conflicting ports (space separated). Ports that belong to our
+# OWN already-enabled portal (reinstall case) are not conflicts. Tests may
+# force the list deterministically via MEDIA_PORTS_BUSY_OVERRIDE.
+media_port_conflicts() {
+    local public="$1" out=""
+    if [[ -n "${MEDIA_PORTS_BUSY_OVERRIDE:-}" ]]; then
+        printf '%s\n' $MEDIA_PORTS_BUSY_OVERRIDE
+        return 0
+    fi
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
+    local mine=0
+    if [[ "$(media_portal_enabled)" == 1 ]]; then
+        media_vhost_ours "$avail" xray-media-portal "${MEDIA_HTTP_PORT}" && mine=1
+    fi
+    if media_port_listening "${MEDIA_HTTP_PORT:-8080}" && [[ "$mine" != 1 ]]; then
+        out="${MEDIA_HTTP_PORT:-8080}"
+    fi
+    if [[ "${SECURITY:-tls}" == reality ]]; then
+        if media_port_listening "${MASK_LOCAL_PORT:-8444}" && [[ "$mine" != 1 ]]; then
+            out+="${out:+ }${MASK_LOCAL_PORT:-8444}"
+        fi
+    fi
+    if [[ "$public" == 1 ]] && media_port_listening 443; then
+        if [[ "$mine" == 1 ]] && grep -q 'listen 443 ssl;' "$avail" 2>/dev/null; then
+            :   # our own public listener
+        else
+            out+="${out:+ }443"
+        fi
+    fi
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
 }
 
 # Patch only the VLESS TCP+TLS inbound: add/remove fallbacks. Routing rules,
@@ -1362,12 +1492,26 @@ JQEOF
         rm -f "$tmp"; core_err "Проверка TLS fallback не прошла — конфигурация не заменена."; return 1
     fi
     chmod 640 "$tmp" 2>/dev/null || true
+    # Validate the CANDIDATE config before it replaces the active one: a failed
+    # xray run -test must not leave a broken config on disk.
+    if have xray; then
+        xray run -test -config "$tmp" >/dev/null 2>&1 || {
+            rm -f "$tmp"; core_err "xray run -test провалился — config.json не изменён."; return 1; }
+    fi
     mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
     return 0
 }
 
+# ── Transactional apply (P2) ─────────────────────────────────────────────────
+# enable/disable/reinstall snapshot every object they may touch into a
+# private 0700 directory, validate (nginx -t, candidate Xray config, symlink
+# targets, portal files, settings) and only then reload Nginx. Any failure
+# restores files, permissions, .settings, the original Xray config and the
+# original symlink/targets, brings managed Nginx back in sync if it was
+# really reloaded, and removes all temporary backups. settings_set failures
+# are never suppressed. Partial rollbacks are reported explicitly.
 mediaportal_apply() {
-    local enable="$1" domain cert key mode public site link backup subs="" ok=0
+    local enable="$1" domain cert key mode public site link mask_site reality
     mode="${ACME_MODE:-own-nginx}"
     if [[ "$mode" == "existing-webroot" ]]; then
         core_err "Внешний веб-сервер не управляется проектом — медиапортал не включается автоматически."
@@ -1376,54 +1520,170 @@ mediaportal_apply() {
     domain="${DOMAIN:-$(settings_get domain 2>/dev/null || true)}"
     cert="${CERT_FILE:-/usr/local/etc/xray/tls/fullchain.pem}"
     key="${KEY_FILE:-/usr/local/etc/xray/tls/privkey.pem}"
-    site="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-media-portal"
-    link="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}/xray-media-portal"
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+    local enabled="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+    site="$avail/xray-media-portal"; link="$enabled/xray-media-portal"
+    mask_site="$avail/xray-mask"
+    reality=0; [[ "${SECURITY:-tls}" == reality ]] && reality=1
+
+    # ── Pre-flight: ownership, ports, foreign dir — ZERO writes ──────────
+    media_site_ok "$site" xray-media-portal "${MEDIA_HTTP_PORT}" || return 1
+    media_link_ok "$link" "$site" || return 1
+    if [[ "$reality" == 1 ]]; then
+        media_site_ok "$mask_site" xray-mask "${MASK_LOCAL_PORT}" || return 1
+    fi
+    public=0; [[ "${SEL_TCP:-0}" != 1 ]] && public=1
+    local busy
+    busy=$(media_port_conflicts "$public") || busy="$busy"
+    if [[ -n "$busy" ]]; then
+        core_err "Порт(ы) уже заняты другими службами: $busy — система не изменена."; return 1
+    fi
+    local foreign
+    foreign=$(media_dir_foreign "$MEDIA_PORTAL_DIR")
+    if [[ -n "$foreign" && "$enable" == 1 ]]; then
+        core_err "$MEDIA_PORTAL_DIR содержит файлы не портала ($(printf '%s ' $foreign)) — операция прервана до изменений."
+        return 1
+    fi
+
+    # ── Private transaction directory (0700); removed on every exit ──────
+    local tx
+    tx=$(mktemp -d "${TMPDIR:-/tmp}/media-tx.XXXXXX") || { core_err "Не удалось создать каталог транзакции медиапортала."; return 1; }
+    chmod 700 "$tx" 2>/dev/null || true
+    TMP_FILES+=("$tx")
+
+    local S_site=0 S_link=0 S_link_target="" S_mask=0 S_files=0 S_config=0
+    local old_setting reload_done=0 wrote_files=0 patched=0 failmsg=""
+    old_setting="$(settings_get media_portal 2>/dev/null || echo 0)"
+    [[ -f "$site" ]] && { cp -a "$site" "$tx/site" 2>/dev/null || true; S_site=1; }
+    if [[ -L "$link" || -e "$link" ]]; then
+        S_link=1
+        S_link_target="$(readlink "$link" 2>/dev/null || echo '')"
+    fi
+    [[ -f "$mask_site" ]] && { cp -a "$mask_site" "$tx/mask" 2>/dev/null || true; S_mask=1; }
+    [[ -d "$MEDIA_PORTAL_DIR" ]] && { cp -a "$MEDIA_PORTAL_DIR" "$tx/portal" 2>/dev/null || true; S_files=1; }
+    [[ -f "${CONFIG_FILE:-/nonexistent}" ]] && { cp -a "$CONFIG_FILE" "$tx/config.json" 2>/dev/null || true; S_config=1; }
+
+    mediaportal_rollback() {
+        local r=0
+        # 1. Xray config — byte-identical original back on disk
+        if [[ "$patched" == 1 && "$S_config" == 1 ]]; then
+            cp -a "$tx/config.json" "$CONFIG_FILE" 2>/dev/null || r=1
+        fi
+        # 2. Portal files: full snapshot restore, or removal of only our files
+        if [[ "$wrote_files" == 1 ]]; then
+            if [[ "$S_files" == 1 ]]; then
+                rm -rf "$MEDIA_PORTAL_DIR" 2>/dev/null || r=1
+                cp -a "$tx/portal" "$MEDIA_PORTAL_DIR" 2>/dev/null || r=1
+            else
+                rm -rf "$MEDIA_PORTAL_DIR" 2>/dev/null || r=1
+            fi
+        fi
+        # 3. Managed vhost files and the enabled symlink (original target)
+        if [[ "$S_site" == 1 ]]; then
+            cp -a "$tx/site" "$site" 2>/dev/null || r=1
+        elif [[ -e "$site" || -L "$site" ]]; then
+            rm -f "$site" 2>/dev/null || r=1
+        fi
+        if [[ "$S_link" == 1 ]]; then
+            ln -sfn "$S_link_target" "$link" 2>/dev/null || r=1
+        elif [[ -L "$link" || -e "$link" ]]; then
+            rm -f "$link" 2>/dev/null || r=1
+        fi
+        if [[ "$reality" == 1 ]]; then
+            if [[ "$S_mask" == 1 ]]; then
+                cp -a "$tx/mask" "$mask_site" 2>/dev/null || r=1
+            elif [[ -e "$mask_site" || -L "$mask_site" ]]; then
+                rm -f "$mask_site" 2>/dev/null || r=1
+            fi
+        fi
+        # 4. Settings — failure is reported, never suppressed
+        settings_set media_portal "$old_setting" 2>/dev/null || r=1
+        # 5. Managed Nginx back in sync ONLY if this transaction really reloaded it
+        if [[ "$reload_done" == 1 ]] && have nginx; then
+            nginx -t >/dev/null 2>&1 || r=1
+            systemctl reload nginx >/dev/null 2>&1 || r=1
+        fi
+        return "$r"
+    }
+
+    local step_ok=1
+    local subs
+    subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
 
     if [[ "$enable" == 1 ]]; then
-        # Public 443 is free only when there is no VLESS TCP inbound on 443.
-        public=0
-        if [[ "${SEL_TCP:-0}" != 1 ]]; then public=1; fi
-        write_media_portal_files "$MEDIA_PORTAL_DIR" || return 1
-        [[ -f "$site" ]] && { backup=$(mktemp); cp -a "$site" "$backup" || return 1; }
-        gen_media_vhost "$domain" "$cert" "$key" "$public" > "$site" || return 1
-        ln -sfn "$site" "$link" || return 1
-        if [[ "${SECURITY:-tls}" == reality ]]; then
-            gen_mask_vhost "$domain" "$cert" "$key" 1 > "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask" || return 1
+        if ! write_media_portal_files "$MEDIA_PORTAL_DIR"; then
+            step_ok=0; failmsg="не удалось записать файлы портала"
+        else
+            wrote_files=1
+            if ! gen_media_vhost "$domain" "$cert" "$key" "$public" > "$site" 2>/dev/null; then
+                step_ok=0; failmsg="не удалось записать vhost медиапортала"
+            fi
         fi
-        settings_set media_portal 1 2>/dev/null || true
+        [[ "$step_ok" == 1 ]] && { ln -sfn "$site" "$link" 2>/dev/null || { step_ok=0; failmsg="не удалось создать symlink медиапортала"; }; }
+        if [[ "$step_ok" == 1 && "$reality" == 1 ]]; then
+            gen_mask_vhost "$domain" "$cert" "$key" 1 > "$mask_site" 2>/dev/null || { step_ok=0; failmsg="не удалось записать REALITY fallback"; }
+        fi
+        [[ "$step_ok" == 1 ]] && { settings_set media_portal 1 || { step_ok=0; failmsg="не удалось сохранить media_portal в .settings"; }; }
     else
-        [[ -L "$link" ]] && rm -f "$link"
-        [[ -f "$site" ]] && rm -f "$site"
-        [[ -d "$MEDIA_PORTAL_DIR" ]] && rm -rf "$MEDIA_PORTAL_DIR"
-        if [[ "${SECURITY:-tls}" == reality ]]; then
-            gen_mask_vhost "$domain" "$cert" "$key" 0 > "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}/xray-mask" || return 1
+        [[ -L "$link" ]] && { rm -f "$link" 2>/dev/null || { step_ok=0; failmsg="не удалось удалить symlink медиапортала"; }; }
+        [[ "$step_ok" == 1 && -f "$site" ]] && { rm -f "$site" 2>/dev/null || { step_ok=0; failmsg="не удалось удалить vhost медиапортала"; }; }
+        if [[ "$step_ok" == 1 && "$reality" == 1 ]]; then
+            gen_mask_vhost "$domain" "$cert" "$key" 0 > "$mask_site" 2>/dev/null || { step_ok=0; failmsg="не удалось восстановить REALITY fallback"; }
         fi
-        settings_set media_portal 0 2>/dev/null || true
+        if [[ "$step_ok" == 1 ]]; then
+            if [[ -z "$foreign" ]]; then
+                if [[ -d "$MEDIA_PORTAL_DIR" ]]; then
+                    rm -rf "$MEDIA_PORTAL_DIR" 2>/dev/null || { step_ok=0; failmsg="не удалось удалить файлы портала"; }
+                    wrote_files=1
+                fi
+            else
+                if media_portal_remove_owned_files "$MEDIA_PORTAL_DIR"; then
+                    wrote_files=1
+                    printf 'Файлы портала удалены; чужие файлы в %s сохранены.\n' "$MEDIA_PORTAL_DIR" >&2
+                else
+                    step_ok=0; failmsg="не удалось удалить файлы портала"
+                fi
+            fi
+        fi
+        [[ "$step_ok" == 1 ]] && { settings_set media_portal 0 || { step_ok=0; failmsg="не удалось сохранить media_portal в .settings"; }; }
     fi
 
-    subs=$(cat "${SUBS_DOMAIN_FILE:-/usr/local/etc/xray/subscription-domain}" 2>/dev/null || true)
-    if have nginx; then
-        nginx -t >/dev/null 2>&1 || { core_err "nginx -t провалился после изменения медиапортала."; return 1; }
+    # ── Validation gates — nginx -t, then the candidate Xray config ──────
+    if [[ "$step_ok" == 1 ]] && have nginx; then
+        nginx -t >/dev/null 2>&1 || { step_ok=0; failmsg="nginx -t провалился"; }
+    fi
+    if [[ "$step_ok" == 1 && -f "${CONFIG_FILE:-/nonexistent}" ]]; then
+        media_patch_xray_config "$enable" || { step_ok=0; failmsg="не удалось применить TLS fallback"; }
+        [[ "$step_ok" == 1 ]] && patched=1
+    fi
+    # ── Reload managed Nginx only after every file and config check ──────
+    if [[ "$step_ok" == 1 ]] && have nginx; then
         if systemctl is-active --quiet nginx 2>/dev/null; then
-            systemctl reload nginx >/dev/null 2>&1 \
-                || { core_err "Не удалось перезагрузить nginx после изменения медиапортала."; return 1; }
+            reload_done=1
+            systemctl reload nginx >/dev/null 2>&1 || { step_ok=0; failmsg="Не удалось перезагрузить nginx"; }
         elif [[ "$enable" == 1 || -n "$subs" ]]; then
-            # Enable/start only when the site or subscriptions actually need it.
-            systemctl enable --now nginx >/dev/null 2>&1 \
-                || { core_err "Не удалось запустить nginx для медиапортала."; return 1; }
+            reload_done=1
+            systemctl enable --now nginx >/dev/null 2>&1 || { step_ok=0; failmsg="не удалось запустить nginx"; }
         fi
-        if [[ "$enable" == 1 ]] && ! systemctl is-active --quiet nginx 2>/dev/null; then
-            core_err "nginx не активен после включения медиапортала."
-            return 1
+        if [[ "$step_ok" == 1 && "$enable" == 1 ]] && ! systemctl is-active --quiet nginx 2>/dev/null; then
+            step_ok=0; failmsg="nginx не активен после включения медиапортала"
         fi
     fi
-    if [[ -f "$CONFIG_FILE" ]]; then
-        media_patch_xray_config "$enable" || return 1
-        if have xray; then
-            xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
-                core_err "xray run -test провалился после изменения TLS fallback."; return 1; }
-        fi
+    # ── Final config validation of the ACTIVE file ────────────────────────
+    if [[ "$step_ok" == 1 ]] && have xray && [[ -f "${CONFIG_FILE:-/nonexistent}" ]]; then
+        xray run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || { step_ok=0; failmsg="xray run -test провалился"; }
     fi
+
+    if [[ "$step_ok" != 1 ]]; then
+        if ! mediaportal_rollback; then
+            core_err "Медиапортал: $failmsg. ОТМЕНА НЕ ПОЛНАЯ — проверьте вручную: $site, $link, .settings (media_portal), ${CONFIG_FILE:-config.json}."
+        else
+            core_err "Медиапортал: $failmsg. Все изменения откачены."
+        fi
+        rm -rf "$tx" 2>/dev/null
+        return 1
+    fi
+    rm -rf "$tx" 2>/dev/null
     printf 'mediaportal applied: %s\n' "$([[ "$enable" == 1 ]] && echo enabled || echo disabled)"
     return 0
 }

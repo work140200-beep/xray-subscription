@@ -18,7 +18,9 @@
 #      control, PEM swap detection). Runs entirely inside scratch.
 
 # Trees a suite must never modify or reference. Unquoted use is intentional.
-# shellcheck disable=SC2086
+# The variable is read by the suites that source this file, so a standalone
+# ShellCheck run cannot see the use.
+# shellcheck disable=SC2086,SC2034
 CANARY_HOST_DIRS="/etc/nginx /etc/letsencrypt /etc/sysctl.d /usr/local/etc/xray /usr/local/bin /var/www"
 
 canary_host_present() { [[ -d /etc/nginx || -d /usr/local/etc/xray ]]; }

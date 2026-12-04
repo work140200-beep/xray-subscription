@@ -3213,25 +3213,18 @@ if id xray >/dev/null 2>&1; then
     local reader
     reader=$(command -v runuser >/dev/null 2>&1 && echo runuser || echo none)
     if [[ "$reader" == runuser && "$(id -u)" == 0 ]]; then
-        # Dedicated scratch path for the read check. The main slice scratch is
-        # 0700 by design; only this path and its TMPDIR ancestor are made
-        # traversable. The config copy is set to the production ownership/mode
-        # (root:xray 0640) because the guard under test here is traversal +
-        # read, not ownership (18/18b/18b-1 cover attributes and failure
-        # injection). The original $cfg is not modified.
-        local xr p top
-        if ! xr=$(make_tmp_dir); then
+        # Dedicated scratch path for the read check. Never chmod TMPDIR or any
+        # parent: the parent must already allow xray traversal. Only the new
+        # directory is made 0755, and the config copy is root:xray 0640.
+        # The original $cfg is not modified.
+        local xr tmp_parent
+        tmp_parent="${TMPDIR%/}"
+        if [[ ! -d "$tmp_parent" || "$tmp_parent" == "/" ]] || \
+           ! runuser -u xray -- test -x "$tmp_parent" 2>/dev/null; then
+            ok "guard: xray read check [deferred: TMPDIR not traversable by xray]"
+        elif ! xr=$(make_tmp_dir); then
             bad "guard: xray read scratch create" "cannot create scratch"
         else
-            top="${TMPDIR%/}"
-            p="$xr"
-            while [[ -n "$p" && "$p" != "/" ]]; do
-                if [[ "$p" == "$top" || "$p" == "$top"/* ]]; then
-                    chmod o+rx "$p" 2>/dev/null || true
-                fi
-                [[ "$p" == "$top" ]] && break
-                p=$(dirname "$p")
-            done
             chmod 0755 "$xr" 2>/dev/null || true
             cp -p "$cfg" "$xr/config.json" 2>/dev/null || true
             local cfg_hash xr_hash
@@ -3249,7 +3242,7 @@ if id xray >/dev/null 2>&1; then
                 "$(runuser -u xray -- cat "$xr/config.json" >/dev/null 2>&1; echo $?)"
         fi
     else
-        ok "guard: xray read check skipped (no root/runuser/xray)"
+        ok "guard: xray read check [deferred: not root or no runuser]"
     fi
 else
     ok "guard: xray user read check [deferred: no xray user in this environment]"

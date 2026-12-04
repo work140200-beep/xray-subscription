@@ -102,6 +102,7 @@ trap cleanup_unit_artifacts EXIT
 
 PASS=0
 FAIL=0
+DEFERRED=0
 FAILED_NAMES=""
 SLICE="${1:-all}"
 
@@ -114,6 +115,10 @@ fi
 
 hdr() { printf '\n=== %s ===\n' "$1"; }
 ok() { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+deferred() {
+    DEFERRED=$((DEFERRED+1))
+    printf '  DEFERRED %s\n' "$1"
+}
 bad() { FAIL=$((FAIL+1)); FAILED_NAMES="$FAILED_NAMES $1"; printf '  FAIL %s :: %s\n' "$1" "${2:-}"; }
 
 # assert_eq NAME EXPECTED ACTUAL
@@ -3139,8 +3144,8 @@ assert_eq "guard: group preserved after disable" "$g" "$(stat -c '%g' "$cfg")"
 # chmod is not representable (verified: stat reports 644 for a 640 request).
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-        ok "guard: config mode preserved [deferred: $(uname -s) cannot represent 0640]"
-        ok "guard: mode preserved after disable [deferred]" ;;
+        deferred "guard: config mode preserved [deferred: $(uname -s) cannot represent 0640]"
+        deferred "guard: mode preserved after disable [deferred: $(uname -s) cannot represent a mode change]" ;;
     *)
         assert_eq "guard: config mode preserved" "640" "$(stat -c '%a' "$cfg")"
         assert_eq "guard: mode preserved after disable" "640" "$(stat -c '%a' "$cfg")" ;;
@@ -3152,7 +3157,7 @@ esac
 #      representable), so the injection is exercised on real POSIX filesystems.
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-        ok "guard: attribute failure injection [deferred: $(uname -s) cannot represent a mode difference]"
+        deferred "guard: attribute failure injection [deferred: $(uname -s) cannot represent a mode difference]"
         ;;
     *)
         reset_guard
@@ -3206,7 +3211,7 @@ if [[ "$(id -u)" == 0 ]] && command -v chown >/dev/null 2>&1; then
     tmp_after=$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' 2>/dev/null | wc -l | tr -d ' ')
     assert_eq "guard: chown failure removes the temp candidate" "$tmp_before" "$tmp_after"
 else
-    ok "guard: dedicated chown failure [deferred: $(uname -s) is not root / cannot create an owner gap]"
+    deferred "guard: dedicated chown failure [deferred: $(uname -s) is not root / cannot create an owner gap]"
 fi
 
 if id xray >/dev/null 2>&1; then
@@ -3221,7 +3226,7 @@ if id xray >/dev/null 2>&1; then
         tmp_parent="${TMPDIR%/}"
         if [[ ! -d "$tmp_parent" || "$tmp_parent" == "/" ]] || \
            ! runuser -u xray -- test -x "$tmp_parent" 2>/dev/null; then
-            ok "guard: xray read check [deferred: TMPDIR not traversable by xray]"
+            deferred "guard: xray read check [deferred: TMPDIR not traversable by xray]"
         elif ! xr=$(make_tmp_dir); then
             bad "guard: xray read scratch create" "cannot create scratch"
         else
@@ -3242,10 +3247,10 @@ if id xray >/dev/null 2>&1; then
                 "$(runuser -u xray -- cat "$xr/config.json" >/dev/null 2>&1; echo $?)"
         fi
     else
-        ok "guard: xray read check [deferred: not root or no runuser]"
+        deferred "guard: xray read check [deferred: not root or no runuser]"
     fi
 else
-    ok "guard: xray user read check [deferred: no xray user in this environment]"
+    deferred "guard: xray user read check [deferred: no xray user in this environment]"
 fi
 
 # 18c. Enabled path of the REALITY mask: a foreign symlink, regular file or
@@ -3743,6 +3748,6 @@ fi
 # registered dirs; the EXIT trap repeats it harmlessly (idempotent) and also
 # covers early/abnormal exits before this line.
 cleanup_unit_artifacts
-printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
+printf 'PASS=%s FAIL=%d DEFERRED=%d\n' '***' "$FAIL" "$DEFERRED"
 [[ -n "$FAILED_NAMES" ]] && printf 'FAILED:%s\n' "$FAILED_NAMES"
 [[ "$FAIL" -eq 0 ]]

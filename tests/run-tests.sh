@@ -3212,17 +3212,44 @@ fi
 if id xray >/dev/null 2>&1; then
     local reader
     reader=$(command -v runuser >/dev/null 2>&1 && echo runuser || echo none)
-    if [[ "$reader" == runuser ]]; then
-        assert_true "guard: xray user can read patched config" \
-            "$(runuser -u xray -- cat "$cfg" >/dev/null 2>&1; echo $?)"
-        [[ "$(id -un)" == root ]] && chown root:xray "$cfg" 2>/dev/null || true
-        if [[ "$(id -un)" == root ]]; then
-            assert_eq "guard: root:xray mode" "640" "$(stat -c '%a' "$cfg")"
+    if [[ "$reader" == runuser && "$(id -u)" == 0 ]]; then
+        # Dedicated scratch path for the read check. The main slice scratch is
+        # 0700 by design; only this path and its TMPDIR ancestor are made
+        # traversable. The config copy is set to the production ownership/mode
+        # (root:xray 0640) because the guard under test here is traversal +
+        # read, not ownership (18/18b/18b-1 cover attributes and failure
+        # injection). The original $cfg is not modified.
+        local xr p top
+        if ! xr=$(make_tmp_dir); then
+            bad "guard: xray read scratch create" "cannot create scratch"
+        else
+            top="${TMPDIR%/}"
+            p="$xr"
+            while [[ -n "$p" && "$p" != "/" ]]; do
+                if [[ "$p" == "$top" || "$p" == "$top"/* ]]; then
+                    chmod o+rx "$p" 2>/dev/null || true
+                fi
+                [[ "$p" == "$top" ]] && break
+                p=$(dirname "$p")
+            done
+            chmod 0755 "$xr" 2>/dev/null || true
+            cp -p "$cfg" "$xr/config.json" 2>/dev/null || true
+            local cfg_hash xr_hash
+            cfg_hash=$(sha256sum "$cfg" | cut -d' ' -f1)
+            xr_hash=$(sha256sum "$xr/config.json" | cut -d' ' -f1)
+            assert_eq "guard: xray read copy is the patched config" "$cfg_hash" "$xr_hash"
+            chown root:xray "$xr/config.json" 2>/dev/null || true
+            chmod 0640 "$xr/config.json" 2>/dev/null || true
+            assert_true "guard: xray user can read patched config" \
+                "$(runuser -u xray -- cat "$xr/config.json" >/dev/null 2>&1; echo $?)"
+            assert_eq "guard: root:xray mode" "640" "$(stat -c '%a' "$xr/config.json")"
+            assert_eq "guard: root:xray owner" "0" "$(stat -c '%u' "$xr/config.json")"
+            assert_eq "guard: root:xray group" "$(id -g xray)" "$(stat -c '%g' "$xr/config.json")"
             assert_true "guard: xray reads root:xray config" \
-                "$(runuser -u xray -- cat "$cfg" >/dev/null 2>&1; echo $?)"
+                "$(runuser -u xray -- cat "$xr/config.json" >/dev/null 2>&1; echo $?)"
         fi
     else
-        ok "guard: xray read check skipped (no runuser)"
+        ok "guard: xray read check skipped (no root/runuser/xray)"
     fi
 else
     ok "guard: xray user read check [deferred: no xray user in this environment]"

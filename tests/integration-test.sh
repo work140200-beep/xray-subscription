@@ -1025,13 +1025,14 @@ esac
 EOF
 chmod +x "$WEBSTUB"/*
 : > "$SYSLOG"
+WEB_TEST_PATH="$(shell_path "$WEBSTUB"):$(shell_path "$STUB"):$P02PATH:/usr/bin:/bin"
 run_ctl_web() {
-  PATH="$(shell_path "$WEBSTUB"):$P02PATH:$PATH" TMPDIR="$SCRATCH" \
+  PATH="$WEB_TEST_PATH" TMPDIR="$SCRATCH" \
   MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
   NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
   LE_LIVE="$WEBLE" bash "$BIN/xrayctl" "$@" 2>&1
 }
-out=$(PATH="$(shell_path "$WEBSTUB"):$P02PATH:$PATH" command -v nginx 2>/dev/null || echo notfound)
+out=$(PATH="$WEB_TEST_PATH" command -v nginx 2>/dev/null || echo notfound)
 assert_eq "ctl guard: no nginx binary in web-root PATH" "notfound" "$out"
 sed -i "s/^acme_mode: .*/acme_mode: existing-webroot/" "$SETTINGS_FILE"
 sd_out=$(printf 'new.example.com\n' | run_ctl_web setdomain 2>&1); sd_rc=$?

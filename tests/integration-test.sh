@@ -1023,9 +1023,12 @@ case "\$url" in
   *) exit 22 ;;
 esac
 EOF
+# The setdomain path needs the xray stub, but must NOT expose a nginx stub:
+# the existing-webroot assertion proves nginx is absent from the isolated PATH.
+cp "$STUB/xray" "$WEBSTUB/xray"
 chmod +x "$WEBSTUB"/*
 : > "$SYSLOG"
-WEB_TEST_PATH="$(shell_path "$WEBSTUB"):$(shell_path "$STUB"):$P02PATH:/usr/bin:/bin"
+WEB_TEST_PATH="$(shell_path "$WEBSTUB"):$P02PATH:/usr/bin:/bin"
 run_ctl_web() {
   PATH="$WEB_TEST_PATH" TMPDIR="$SCRATCH" \
   MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \

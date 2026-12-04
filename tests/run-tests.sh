@@ -3736,18 +3736,27 @@ if canary_host_present; then
         rm -f "$CANARY_AFTER"
     fi
     if command -v openssl >/dev/null 2>&1; then
-        for pem in /usr/local/etc/xray/tls/fullchain.pem \
-                   /usr/local/etc/xray/tls-subs/fullchain.pem; do
-            [[ -f "$pem" ]] || continue
-            assert_true "canary: $pem is a valid certificate" \
-                "$(openssl x509 -noout -in "$pem" >/dev/null 2>&1; echo $?)"
-        done
+        # MSYS/Windows has no Linux production certificate host: the absolute
+        # paths below are test fixtures (e.g. 5-byte "CERT\n"), not the VPS1
+        # certificates. Defer this check there; Linux keeps strict validation.
+        case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*)
+                deferred "canary: production certificate validity [deferred: non-POSIX host uses fixtures, not production certs]" ;;
+            *)
+                for pem in /usr/local/etc/xray/tls/fullchain.pem \
+                           /usr/local/etc/xray/tls-subs/fullchain.pem; do
+                    [[ -f "$pem" ]] || continue
+                    assert_true "canary: $pem is a valid certificate" \
+                        "$(openssl x509 -noout -in "$pem" >/dev/null 2>&1; echo $?)"
+                done
+                ;;
+        esac
     fi
 fi
 # Explicit cleanup after the canary has read the registry and scanned the
 # registered dirs; the EXIT trap repeats it harmlessly (idempotent) and also
 # covers early/abnormal exits before this line.
 cleanup_unit_artifacts
-printf 'PASS=%s FAIL=%d DEFERRED=%d\n' '***' "$FAIL" "$DEFERRED"
+printf 'PASS=%d FAIL=%d DEFERRED=%d\n' "$PASS" "$FAIL" "$DEFERRED"
 [[ -n "$FAILED_NAMES" ]] && printf 'FAILED:%s\n' "$FAILED_NAMES"
 [[ "$FAIL" -eq 0 ]]

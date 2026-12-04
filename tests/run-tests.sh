@@ -3230,9 +3230,58 @@ fi
 
 # 18c. Enabled path of the REALITY mask: a foreign symlink, regular file or
 #      directory must be refused before ANY change, both by enable and by
-#      disable. The object itself is verified (type, target, bytes, mode),
-#      not a find|sha of its children (which is empty for a regular file and
-#      never inspects a root symlink).
+#      disable. Every object is verified IMMEDIATELY after each refusal:
+#      type, target (symlink), bytes, permissions and — for a directory —
+#      the full tree and every nested file. The managed vhost in
+#      sites-available is compared by sha256 after each operation too.
+guard_mask_obj_preserved() {
+    local when="$1" kind="$2"
+    case "$kind" in
+        symlink)
+            assert_true "guard: foreign symlink still a link ($kind, $when)" \
+                "$([[ -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign symlink target unchanged ($kind, $when)" "$link_before" \
+                "$(readlink "$d/enabled/xray-mask" 2>/dev/null)"
+            assert_true "guard: foreign symlink target exists ($kind, $when)" \
+                "$([[ -e "$d/avail/other-mask-vhost" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign symlink target bytes unchanged ($kind, $when)" "$tgt_before" \
+                "$(sha256sum "$d/avail/other-mask-vhost" | cut -d' ' -f1)"
+            ;;
+        regular)
+            assert_true "guard: foreign regular still a file ($kind, $when)" \
+                "$([[ -f "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign regular bytes unchanged ($kind, $when)" "$file_before" \
+                "$(sha256sum "$d/enabled/xray-mask" | cut -d' ' -f1)"
+            assert_eq "guard: foreign regular mode unchanged ($kind, $when)" "$mode_before" \
+                "$(stat -c '%a' "$d/enabled/xray-mask")"
+            ;;
+        directory)
+            assert_true "guard: foreign directory still a directory ($kind, $when)" \
+                "$([[ -d "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign directory root mode unchanged ($kind, $when)" "$dir_mode" \
+                "$(stat -c '%a' "$d/enabled/xray-mask")"
+            assert_true "guard: foreign directory sub still a directory ($kind, $when)" \
+                "$([[ -d "$d/enabled/xray-mask/sub" && ! -L "$d/enabled/xray-mask/sub" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign directory sub mode unchanged ($kind, $when)" "$sub_mode" \
+                "$(stat -c '%a' "$d/enabled/xray-mask/sub")"
+            assert_true "guard: foreign directory keep.txt still a file ($kind, $when)" \
+                "$([[ -f "$d/enabled/xray-mask/keep.txt" && ! -L "$d/enabled/xray-mask/keep.txt" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign directory keep.txt mode unchanged ($kind, $when)" "$keep_mode" \
+                "$(stat -c '%a' "$d/enabled/xray-mask/keep.txt")"
+            assert_eq "guard: foreign directory keep.txt bytes unchanged ($kind, $when)" "$keep_hash" \
+                "$(sha256sum "$d/enabled/xray-mask/keep.txt" | cut -d' ' -f1)"
+            assert_true "guard: foreign directory nested.txt still a file ($kind, $when)" \
+                "$([[ -f "$d/enabled/xray-mask/sub/nested.txt" && ! -L "$d/enabled/xray-mask/sub/nested.txt" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign directory nested.txt mode unchanged ($kind, $when)" "$nested_mode" \
+                "$(stat -c '%a' "$d/enabled/xray-mask/sub/nested.txt")"
+            assert_eq "guard: foreign directory nested.txt bytes unchanged ($kind, $when)" "$nested_hash" \
+                "$(sha256sum "$d/enabled/xray-mask/sub/nested.txt" | cut -d' ' -f1)"
+            assert_eq "guard: foreign directory tree unchanged ($kind, $when)" "$tree_before" \
+                "$(cd "$d/enabled/xray-mask" && find . -mindepth 1 | LC_ALL=C sort)"
+            ;;
+    esac
+}
+
 for kind in symlink regular directory; do
     reset_guard
     SECURITY=reality mediaportal_enable >/dev/null 2>&1 || bad "guard: reality enable for mask-link ($kind)" "rc=$?"
@@ -3256,10 +3305,16 @@ for kind in symlink regular directory; do
             printf 'inside\n' > "$d/enabled/xray-mask/keep.txt"
             printf 'nested\n' > "$d/enabled/xray-mask/sub/nested.txt"
             chmod 750 "$d/enabled/xray-mask"
+            chmod 750 "$d/enabled/xray-mask/sub"
             chmod 640 "$d/enabled/xray-mask/keep.txt"
+            chmod 600 "$d/enabled/xray-mask/sub/nested.txt"
             dir_mode=$(stat -c '%a' "$d/enabled/xray-mask")
+            sub_mode=$(stat -c '%a' "$d/enabled/xray-mask/sub")
+            keep_mode=$(stat -c '%a' "$d/enabled/xray-mask/keep.txt")
+            nested_mode=$(stat -c '%a' "$d/enabled/xray-mask/sub/nested.txt")
             keep_hash=$(sha256sum "$d/enabled/xray-mask/keep.txt" | cut -d' ' -f1)
             nested_hash=$(sha256sum "$d/enabled/xray-mask/sub/nested.txt" | cut -d' ' -f1)
+            tree_before=$(cd "$d/enabled/xray-mask" && find . -mindepth 1 | LC_ALL=C sort)
             ;;
     esac
 
@@ -3268,44 +3323,13 @@ for kind in symlink regular directory; do
     assert_contains "guard: foreign mask enabled path named ($kind)" 'xray-mask' "$out"
     assert_eq "guard: mask vhost untouched by enable refusal ($kind)" "$mask_before" \
         "$(sha256sum "$d/avail/xray-mask" | cut -d' ' -f1)"
+    guard_mask_obj_preserved "after enable" "$kind"
 
     out=$(SECURITY=reality mediaportal_disable 2>&1); rc=$?
     assert_false "guard: foreign mask enabled $kind refused (disable)" "$rc"
     assert_eq "guard: mask vhost untouched by disable refusal ($kind)" "$mask_before" \
         "$(sha256sum "$d/avail/xray-mask" | cut -d' ' -f1)"
-
-    case "$kind" in
-        symlink)
-            assert_true "guard: foreign symlink still a link ($kind)" \
-                "$([[ -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
-            assert_eq "guard: foreign symlink target unchanged ($kind)" "$link_before" \
-                "$(readlink "$d/enabled/xray-mask" 2>/dev/null)"
-            assert_true "guard: foreign symlink target exists ($kind)" \
-                "$([[ -e "$d/avail/other-mask-vhost" ]] && echo 0 || echo 1)"
-            assert_eq "guard: foreign symlink target bytes unchanged ($kind)" "$tgt_before" \
-                "$(sha256sum "$d/avail/other-mask-vhost" | cut -d' ' -f1)"
-            ;;
-        regular)
-            assert_true "guard: foreign regular still a file ($kind)" \
-                "$([[ -f "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
-            assert_eq "guard: foreign regular bytes unchanged ($kind)" "$file_before" \
-                "$(sha256sum "$d/enabled/xray-mask" | cut -d' ' -f1)"
-            assert_eq "guard: foreign regular mode unchanged ($kind)" "$mode_before" \
-                "$(stat -c '%a' "$d/enabled/xray-mask")"
-            ;;
-        directory)
-            assert_true "guard: foreign directory still a directory ($kind)" \
-                "$([[ -d "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
-            assert_eq "guard: foreign directory mode unchanged ($kind)" "$dir_mode" \
-                "$(stat -c '%a' "$d/enabled/xray-mask")"
-            assert_eq "guard: foreign directory keep.txt bytes unchanged ($kind)" "$keep_hash" \
-                "$(sha256sum "$d/enabled/xray-mask/keep.txt" | cut -d' ' -f1)"
-            assert_eq "guard: foreign directory nested bytes unchanged ($kind)" "$nested_hash" \
-                "$(sha256sum "$d/enabled/xray-mask/sub/nested.txt" | cut -d' ' -f1)"
-            assert_true "guard: foreign directory sub still a directory ($kind)" \
-                "$([[ -d "$d/enabled/xray-mask/sub" ]] && echo 0 || echo 1)"
-            ;;
-    esac
+    guard_mask_obj_preserved "after disable" "$kind"
 done
 rm -f "$d/avail/other-mask-vhost"
 

@@ -3176,6 +3176,38 @@ case "$(uname -s)" in
         assert_eq "guard: config mode unchanged after failures" "$attr_mode_before" "$(stat -c '%a' "$cfg")"
         ;;
 esac
+# 18b-1. Dedicated MANDATORY chown branch. The candidate created by mktemp
+#        has a different owner/group than a config owned by another uid/gid.
+#        A failing chown must abort BEFORE the candidate replaces the original,
+#        leave the original byte-identical with unchanged owner/group/mode,
+#        apply NO fallback and remove the temporary candidate.
+#        MSYS/NTFS cannot create a real uid/gid gap, so the injection is only
+#        meaningful on a POSIX system with enough privileges; elsewhere the
+#        check is reported as deferred (never as PASS).
+if [[ "$(id -u)" == 0 ]] && command -v chown >/dev/null 2>&1; then
+    reset_guard
+    printf '{"inbounds":[{"protocol":"vless","streamSettings":{"network":"tcp","security":"tls"},"tag":"vless-tcp","settings":{"clients":[]}}]}\n' > "$cfg"
+    chown 12345:12345 "$cfg"
+    chmod 640 "$cfg"
+    chown_uid=$(stat -c '%u' "$cfg"); chown_gid=$(stat -c '%g' "$cfg"); chown_mode=$(stat -c '%a' "$cfg")
+    chown_hash=$(sha256sum "$cfg" | cut -d' ' -f1)
+    tmp_before=$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' 2>/dev/null | wc -l | tr -d ' ')
+    export MEDIA_ATTR_FAIL=1
+    out=$(MEDIA_HTTP_PORT=8080 media_patch_xray_config 1 2>&1); rc=$?
+    unset MEDIA_ATTR_FAIL
+    assert_false "guard: chown failure refuses the patch" "$rc"
+    assert_contains "guard: chown failure reported" 'владельца' "$out"
+    assert_eq "guard: original config byte-identical after chown failure" "$chown_hash" \
+        "$(sha256sum "$cfg" | cut -d' ' -f1)"
+    assert_eq "guard: original owner unchanged after chown failure" "$chown_uid" "$(stat -c '%u' "$cfg")"
+    assert_eq "guard: original group unchanged after chown failure" "$chown_gid" "$(stat -c '%g' "$cfg")"
+    assert_eq "guard: original mode unchanged after chown failure" "$chown_mode" "$(stat -c '%a' "$cfg")"
+    assert_not_contains "guard: no fallback after chown failure" 'fallbacks' "$(cat "$cfg")"
+    tmp_after=$(find "$TMPDIR" -maxdepth 1 -name 'tmp.*' 2>/dev/null | wc -l | tr -d ' ')
+    assert_eq "guard: chown failure removes the temp candidate" "$tmp_before" "$tmp_after"
+else
+    ok "guard: dedicated chown failure [deferred: $(uname -s) is not root / cannot create an owner gap]"
+fi
 
 if id xray >/dev/null 2>&1; then
     local reader
@@ -3196,32 +3228,84 @@ else
     ok "guard: xray user read check [deferred: no xray user in this environment]"
 fi
 
-# 18c. Enabled symlink of the REALITY mask: foreign link/file/directory
-#      refuses before any change (enable and disable).
+# 18c. Enabled path of the REALITY mask: a foreign symlink, regular file or
+#      directory must be refused before ANY change, both by enable and by
+#      disable. The object itself is verified (type, target, bytes, mode),
+#      not a find|sha of its children (which is empty for a regular file and
+#      never inspects a root symlink).
 for kind in symlink regular directory; do
     reset_guard
     SECURITY=reality mediaportal_enable >/dev/null 2>&1 || bad "guard: reality enable for mask-link ($kind)" "rc=$?"
     rm -f "$d/enabled/xray-mask"
-    prior_mask=$(cat "$d/avail/xray-mask")
+    mask_before=$(sha256sum "$d/avail/xray-mask" | cut -d' ' -f1)
     case "$kind" in
         symlink)
             printf 'server { listen 8444; }\n' > "$d/avail/other-mask-vhost"
             ln -s "$d/avail/other-mask-vhost" "$d/enabled/xray-mask"
-            foreign_tgt=$(readlink "$d/enabled/xray-mask") ;;
+            link_before=$(readlink "$d/enabled/xray-mask")
+            tgt_before=$(sha256sum "$d/avail/other-mask-vhost" | cut -d' ' -f1)
+            ;;
         regular)
-            printf 'MINE\n' > "$d/enabled/xray-mask" ;;
+            printf 'MINE\n' > "$d/enabled/xray-mask"
+            chmod 640 "$d/enabled/xray-mask"
+            file_before=$(sha256sum "$d/enabled/xray-mask" | cut -d' ' -f1)
+            mode_before=$(stat -c '%a' "$d/enabled/xray-mask")
+            ;;
         directory)
-            mkdir -p "$d/enabled/xray-mask"; printf 'inside\n' > "$d/enabled/xray-mask/keep.txt" ;;
+            mkdir -p "$d/enabled/xray-mask/sub"
+            printf 'inside\n' > "$d/enabled/xray-mask/keep.txt"
+            printf 'nested\n' > "$d/enabled/xray-mask/sub/nested.txt"
+            chmod 750 "$d/enabled/xray-mask"
+            chmod 640 "$d/enabled/xray-mask/keep.txt"
+            dir_mode=$(stat -c '%a' "$d/enabled/xray-mask")
+            keep_hash=$(sha256sum "$d/enabled/xray-mask/keep.txt" | cut -d' ' -f1)
+            nested_hash=$(sha256sum "$d/enabled/xray-mask/sub/nested.txt" | cut -d' ' -f1)
+            ;;
     esac
-    foreign_content=$(find "$d/enabled/xray-mask" -mindepth 1 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+
     out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
     assert_false "guard: foreign mask enabled $kind refused (enable)" "$rc"
     assert_contains "guard: foreign mask enabled path named ($kind)" 'xray-mask' "$out"
-    assert_eq "guard: foreign mask enabled object untouched ($kind)" "$foreign_content" \
-        "$(find "$d/enabled/xray-mask" -mindepth 1 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+    assert_eq "guard: mask vhost untouched by enable refusal ($kind)" "$mask_before" \
+        "$(sha256sum "$d/avail/xray-mask" | cut -d' ' -f1)"
+
     out=$(SECURITY=reality mediaportal_disable 2>&1); rc=$?
     assert_false "guard: foreign mask enabled $kind refused (disable)" "$rc"
-    assert_eq "guard: mask vhost untouched by refusal ($kind)" "$prior_mask" "$(cat "$d/avail/xray-mask")"
+    assert_eq "guard: mask vhost untouched by disable refusal ($kind)" "$mask_before" \
+        "$(sha256sum "$d/avail/xray-mask" | cut -d' ' -f1)"
+
+    case "$kind" in
+        symlink)
+            assert_true "guard: foreign symlink still a link ($kind)" \
+                "$([[ -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign symlink target unchanged ($kind)" "$link_before" \
+                "$(readlink "$d/enabled/xray-mask" 2>/dev/null)"
+            assert_true "guard: foreign symlink target exists ($kind)" \
+                "$([[ -e "$d/avail/other-mask-vhost" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign symlink target bytes unchanged ($kind)" "$tgt_before" \
+                "$(sha256sum "$d/avail/other-mask-vhost" | cut -d' ' -f1)"
+            ;;
+        regular)
+            assert_true "guard: foreign regular still a file ($kind)" \
+                "$([[ -f "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign regular bytes unchanged ($kind)" "$file_before" \
+                "$(sha256sum "$d/enabled/xray-mask" | cut -d' ' -f1)"
+            assert_eq "guard: foreign regular mode unchanged ($kind)" "$mode_before" \
+                "$(stat -c '%a' "$d/enabled/xray-mask")"
+            ;;
+        directory)
+            assert_true "guard: foreign directory still a directory ($kind)" \
+                "$([[ -d "$d/enabled/xray-mask" && ! -L "$d/enabled/xray-mask" ]] && echo 0 || echo 1)"
+            assert_eq "guard: foreign directory mode unchanged ($kind)" "$dir_mode" \
+                "$(stat -c '%a' "$d/enabled/xray-mask")"
+            assert_eq "guard: foreign directory keep.txt bytes unchanged ($kind)" "$keep_hash" \
+                "$(sha256sum "$d/enabled/xray-mask/keep.txt" | cut -d' ' -f1)"
+            assert_eq "guard: foreign directory nested bytes unchanged ($kind)" "$nested_hash" \
+                "$(sha256sum "$d/enabled/xray-mask/sub/nested.txt" | cut -d' ' -f1)"
+            assert_true "guard: foreign directory sub still a directory ($kind)" \
+                "$([[ -d "$d/enabled/xray-mask/sub" ]] && echo 0 || echo 1)"
+            ;;
+    esac
 done
 rm -f "$d/avail/other-mask-vhost"
 
@@ -3240,7 +3324,8 @@ assert_contains "guard: TLS enable works with busy 8444" 'mediaportal applied: e
 
 # 20. Per-port ownership: 8080 ← xray-media-portal, 8444 ← xray-mask,
 #     public 443 ← the portal's own public listener. The portal vhost proves
-#     NOTHING about 8444.
+#     NOTHING about 8444. Every owned port requires the managed vhost AND an
+#     enabled symlink physically pointing at it.
 # (1) REALITY + own active mask listener → reinstall allowed.
 reset_guard
 : > "$stub/ssports"
@@ -3257,17 +3342,21 @@ reset_guard
 : > "$stub/ssports"
 printf '# managed by xray-subscription (xray-mask)\nserver { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
 ln -s "$d/avail/xray-mask" "$d/enabled/xray-mask"
-printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
 assert_eq "guard: first-enable fixture state" "0" "$(settings_get media_portal)"
 out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
-[[ "$rc" != 0 ]] && printf '%s\\n' "$out" > /tmp/guard-case1a.txt
+[[ "$rc" != 0 ]] && printf '%s\n' "$out" > /tmp/guard-case1a.txt
 assert_eq "guard: first enable with own listening mask allowed" "0" "$rc"
 assert_contains "guard: first enable applied" 'mediaportal applied: enabled' "$out"
+assert_eq "guard: first enable sets media_portal" "1" "$(settings_get media_portal)"
+assert_true "guard: first enable links mask to managed vhost" \
+    "$([[ -L "$d/enabled/xray-mask" ]] && [[ "$(readlink "$d/enabled/xray-mask")" -ef "$d/avail/xray-mask" ]] && echo 0 || echo 1)"
+assert_contains "guard: first enable mask serves portal" 'try_files $uri $uri/ /index.html' "$(cat "$d/avail/xray-mask")"
 # Negative control: same fixture but FOREIGN mask vhost → 8444 unproven.
 reset_guard
 printf 'server { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
 ln -s "$d/avail/xray-mask" "$d/enabled/xray-mask"
-printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
 out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
 assert_false "guard: first enable with foreign mask refuses" "$rc"
 # A foreign mask vhost is cut off even earlier — at vhost ownership — and
@@ -3276,7 +3365,7 @@ assert_contains "guard: foreign mask first enable named" 'xray-mask' "$out"
 # Negative control 2: our mask vhost but enabled symlink MISSING → 8444 unproven.
 reset_guard
 printf '# managed by xray-subscription (xray-mask)\nserver { listen 127.0.0.1:8444; }\n' > "$d/avail/xray-mask"
-printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\\n' > "$stub/ssports"
+printf 'LISTEN 0 128 0.0.0.0:8444 0.0.0.0:*\n' > "$stub/ssports"
 out=$(SECURITY=reality mediaportal_enable 2>&1); rc=$?
 assert_false "guard: first enable without mask symlink refuses" "$rc"
 assert_contains "guard: missing symlink first enable names 8444" '8444' "$out"
@@ -3307,6 +3396,46 @@ SECURITY=tls SEL_TCP=0 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable 
 printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:443 0.0.0.0:*\n' > "$stub/ssports"
 out=$(SECURITY=tls SEL_TCP=0 mediaportal_enable 2>&1); rc=$?
 assert_eq "guard: own enabled portal not a conflict" "0" "$rc"
+# (6) Own portal vhost, enabled symlink REMOVED, busy 8080 → 8080 unproven.
+reset_guard
+: > "$stub/ssports"
+SECURITY=tls SEL_TCP=1 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for missing-portal-link" "rc=$?"
+rm -f "$d/enabled/xray-media-portal"
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls SEL_TCP=1 mediaportal_enable 2>&1); rc=$?
+assert_false "guard: missing portal symlink loses 8080 ownership" "$rc"
+assert_contains "guard: missing portal symlink names 8080" '8080' "$out"
+# (7) Foreign enabled portal symlink → refused before the port gate; target
+#     byte-identical (the link preflight refuses even earlier than 8080).
+reset_guard
+: > "$stub/ssports"
+SECURITY=tls SEL_TCP=1 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for foreign-portal-link" "rc=$?"
+rm -f "$d/enabled/xray-media-portal"
+printf 'server { listen 80; }\n' > "$d/avail/other-portal"
+ln -s "$d/avail/other-portal" "$d/enabled/xray-media-portal"
+link_tgt_before=$(sha256sum "$d/avail/other-portal" | cut -d' ' -f1)
+printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls SEL_TCP=1 mediaportal_enable 2>&1); rc=$?
+assert_false "guard: foreign portal symlink refused" "$rc"
+assert_eq "guard: foreign portal symlink target intact" "$link_tgt_before" \
+    "$(sha256sum "$d/avail/other-portal" | cut -d' ' -f1)"
+# (8) Own portal vhost, enabled symlink REMOVED, busy 443 (public) → 443 unproven.
+reset_guard
+: > "$stub/ssports"
+SECURITY=tls SEL_TCP=0 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for missing-portal-link443" "rc=$?"
+rm -f "$d/enabled/xray-media-portal"
+printf 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls SEL_TCP=0 mediaportal_enable 2>&1); rc=$?
+assert_false "guard: missing portal symlink loses 443 ownership" "$rc"
+assert_contains "guard: missing portal symlink names 443" '443' "$out"
+# (9) SEL_TCP=1 (TCP inbound owns 443): busy 443 is not a media conflict.
+reset_guard
+: > "$stub/ssports"
+SECURITY=tls SEL_TCP=1 mediaportal_enable >/dev/null 2>&1 || bad "guard: enable for SEL_TCP=1" "rc=$?"
+printf 'LISTEN 0 128 0.0.0.0:443 0.0.0.0:*\n' > "$stub/ssports"
+out=$(SECURITY=tls SEL_TCP=1 mediaportal_enable 2>&1); rc=$?
+assert_eq "guard: SEL_TCP=1 does not claim 443" "0" "$rc"
+# (10) Foreign 8080 listener without any portal ownership → refuse.
 reset_guard
 printf 'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n' > "$stub/ssports"
 out=$(SECURITY=tls mediaportal_enable 2>&1); rc=$?

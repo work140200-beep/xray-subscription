@@ -1472,10 +1472,24 @@ media_port_listening() {
     return 1
 }
 
+# Prove that an enabled symlink resolves physically to its managed vhost.
+media_enabled_link_matches() {
+    local link="$1" site="$2" raw target
+    [[ -L "$link" && -e "$site" ]] || return 1
+    raw=$(readlink "$link" 2>/dev/null) || return 1
+    [[ -n "$raw" ]] || return 1
+    target="$raw"
+    [[ "$target" == /* ]] || target="$(dirname "$link")/$target"
+    [[ -e "$target" && "$target" -ef "$site" ]]
+}
+
 # Prints the conflicting ports (space separated). Ownership of a listener is
-# proven per port and per object — the xray-media-portal vhost proves NOTHING
-# about 8444 (that is xray-mask), and the public 443 listener needs its own
-# proof. Tests may force the list deterministically via MEDIA_PORTS_BUSY_OVERRIDE.
+# proved per port and per object: a managed vhost alone is NOT enough, its
+# sites-enabled symlink must resolve physically to that same vhost. 8080 and
+# public 443 belong to xray-media-portal; 8444 belongs to xray-mask (the
+# portal vhost proves NOTHING about 8444). The media_portal setting is not a
+# substitute for listener ownership: the REALITY mask may be active while
+# media_portal=0. Tests may force the list via MEDIA_PORTS_BUSY_OVERRIDE.
 media_port_conflicts() {
     local public="$1" out=""
     if [[ -n "${MEDIA_PORTS_BUSY_OVERRIDE:-}" ]]; then
@@ -1485,36 +1499,31 @@ media_port_conflicts() {
     local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
     local enabled="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
     local own8080=0 own8444=0 own443=0
-    local enabled_flag; enabled_flag=$(media_portal_enabled)
-    # 8444 belongs to OUR mask vhost independent of media_portal_enabled:
-    # on the FIRST enable the state flag is still 0 while the REALITY mask
-    # vhost and its enabled symlink already exist (the mask has been
-    # listening since installation). Proof requires BOTH the managed vhost
-    # and a physically identical enabled symlink.
-    if [[ "${SECURITY:-tls}" == reality ]]; then
-        local mask_link_tgt=""
-        [[ -L "$enabled/xray-mask" ]] && mask_link_tgt=$(readlink "$enabled/xray-mask" 2>/dev/null)
-        if media_vhost_ours "$avail/xray-mask" xray-mask "${MASK_LOCAL_PORT}" \
-                && [[ -n "$mask_link_tgt" ]] \
-                && [[ -e "$mask_link_tgt" && "$mask_link_tgt" -ef "$avail/xray-mask" ]]; then
-            own8444=1
-        fi
-    fi
-    if [[ "$enabled_flag" == 1 ]]; then
-        media_vhost_ours "$avail/xray-media-portal" xray-media-portal "${MEDIA_HTTP_PORT}" \
-            && own8080=1
-        if [[ "$own8080" == 1 && "${SEL_TCP:-0}" != 1 ]] \
-                && grep -q 'listen 443 ssl;' "$avail/xray-media-portal" 2>/dev/null; then
+    local portal_site="$avail/xray-media-portal" portal_link="$enabled/xray-media-portal"
+    local mask_site="$avail/xray-mask" mask_link="$enabled/xray-mask"
+    # 8080 (and the portal's own public 443) need the managed vhost AND a
+    # physically matching enabled symlink.
+    if media_vhost_ours "$portal_site" xray-media-portal "${MEDIA_HTTP_PORT}" \
+       && media_enabled_link_matches "$portal_link" "$portal_site"; then
+        own8080=1
+        if [[ "$public" == 1 && "${SEL_TCP:-0}" != 1 ]] \
+                && grep -q 'listen 443 ssl;' "$portal_site" 2>/dev/null; then
             own443=1
         fi
+    fi
+    # 8444 is independent of media_portal_enabled: the REALITY mask may be
+    # listening since installation while the portal is still disabled.
+    if [[ "${SECURITY:-tls}" == reality ]] \
+       && media_vhost_ours "$mask_site" xray-mask "${MASK_LOCAL_PORT}" \
+       && media_enabled_link_matches "$mask_link" "$mask_site"; then
+        own8444=1
     fi
     if media_port_listening "${MEDIA_HTTP_PORT:-8080}" && [[ "$own8080" != 1 ]]; then
         out="${MEDIA_HTTP_PORT:-8080}"
     fi
-    if [[ "${SECURITY:-tls}" == reality ]]; then
-        if media_port_listening "${MASK_LOCAL_PORT:-8444}" && [[ "$own8444" != 1 ]]; then
-            out+="${out:+ }${MASK_LOCAL_PORT:-8444}"
-        fi
+    if [[ "${SECURITY:-tls}" == reality ]] \
+       && media_port_listening "${MASK_LOCAL_PORT:-8444}" && [[ "$own8444" != 1 ]]; then
+        out+="${out:+ }${MASK_LOCAL_PORT:-8444}"
     fi
     if [[ "$public" == 1 ]] && media_port_listening 443 && [[ "$own443" != 1 ]]; then
         out+="${out:+ }443"

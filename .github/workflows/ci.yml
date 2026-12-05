@@ -33,6 +33,7 @@ jobs:
           mkdir -p xray-dist
           unzip -q Xray-linux-64.zip -d xray-dist
           sudo install -m 0755 xray-dist/xray /usr/local/bin/xray
+          sudo install -m 0644 xray-dist/geoip.dat xray-dist/geosite.dat /usr/local/bin/
           xray version 2>&1 | grep -q '26\.11\.9'
 
       - name: Install ShellCheck 0.11.0

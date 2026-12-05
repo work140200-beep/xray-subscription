@@ -46,7 +46,7 @@ section() { printf '\n%s▌  %s%s\n' "${B}${YE}" "$1" "$R"; }
 item()    { printf '  %s%2s)%s  %s%-18s%s %s\n' "${B}${GR}" "$1" "$R" "${B}" "$2" "$R" "$3"; }
 
 banner() {
-    local art bl addr xstate hstate nstate
+    local art bl xstate hstate nstate
     rule
     if command -v figlet >/dev/null 2>&1; then
         art=$(figlet -w 76 "XRAY" 2>/dev/null)
@@ -57,7 +57,6 @@ banner() {
         printf '%s\n' "${B}${CY}   ██  XRAY / HYSTERIA2  —  ЦЕНТР УПРАВЛЕНИЯ  ██${R}"
     fi
     rule
-    addr=$(head -n1 /usr/local/etc/xray/server-address 2>/dev/null || printf '%s' "$DOMAIN")
     if systemctl is-active --quiet xray 2>/dev/null; then xstate="${GR}ON$R"; else xstate="${RE}OFF$R"; fi
     if systemctl is-active --quiet hysteria-server 2>/dev/null; then hstate="${GR}ON$R"; else hstate="${RE}OFF$R"; fi
     if systemctl is-active --quiet nginx 2>/dev/null; then nstate="${GR}ON$R"; else nstate="${D}OFF$R"; fi
@@ -101,6 +100,14 @@ while true; do
     add hy2restart      'пересобрать конфиг и перезапустить Hysteria2'
     add setdomain       'сменить домен и сертификат'
     add fixcert         'перевыпустить сертификат'
+
+    # New functionality is added AFTER all legacy sections; legacy item numbers
+    # and ordering are never changed.
+    section 'HOME MEDIA PORTAL'
+    add mediaportalstatus 'состояние медиапортала'
+    add mediaportalenable 'включить медиапортал'
+    add mediaportaldisable 'отключить медиапортал'
+    add mediaportalreinstall 'переустановить медиапортал'
 
     printf '\n'
     printf '%s' "${B}${CY}  Ваш выбор [0 — выход]: ${R}"

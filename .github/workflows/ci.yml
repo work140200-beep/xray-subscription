@@ -88,7 +88,7 @@ jobs:
           export TMPDIR=/tmp
           export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
           sudo -E env PATH="$PATH" bash tests/run-tests.sh all 2>&1 | tee unit.log
-          line=$(grep -E '^PASS=*** FAIL=0 DEFERRED=0$' unit.log | tail -1)
+          line=$(grep -E '^PASS=[0-9]+ FAIL=0 DEFERRED=0$' unit.log | tail -1)
           if [[ -z "$line" ]]; then
             echo "Unexpected unit final line:"
             tail -80 unit.log
@@ -101,7 +101,7 @@ jobs:
           export TMPDIR=/tmp
           export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
           bash tests/integration-test.sh 2>&1 | tee integration.log
-          line=$(grep -E '^INTEGRATION PASS=*** FAIL=0$' integration.log | tail -1)
+          line=$(grep -E '^INTEGRATION PASS=[0-9]+ FAIL=0$' integration.log | tail -1)
           if [[ -z "$line" ]]; then
             echo "Unexpected integration final line:"
             tail -80 integration.log

@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y jq openssl python3 util-linux curl unzip xz-utils python3-yaml
+
+      - name: Install Xray v26.11.9
+        run: |
+          set -euo pipefail
+          curl -fsSL -o Xray-linux-64.zip \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  Xray-linux-64.zip" | sha256sum -c -
+          rm -rf xray-dist
+          mkdir -p xray-dist
+          unzip -q Xray-linux-64.zip -d xray-dist
+          sudo install -m 0755 xray-dist/xray /usr/local/bin/xray
+          xray version 2>&1 | grep -q '26\.11\.9'
+
+      - name: Install ShellCheck 0.11.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck.tar.xz" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/shellcheck"
+          mkdir -p "$RUNNER_TEMP/shellcheck"
+          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+          sudo install -m 0755 "$RUNNER_TEMP/shellcheck/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version | grep -q '0\.11\.0'
+
+      - name: Create xray user/group
+        run: |
+          set -euo pipefail
+          if ! getent group xray >/dev/null; then
+            sudo groupadd xray
+          fi
+          if ! id -u xray >/dev/null 2>&1; then
+            sudo useradd --system --gid xray --home-dir /home/xray --create-home --shell /usr/sbin/nologin xray
+          fi
+          getent group xray
+          id xray
+
+      - name: Check workflow YAML
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/ci.yml", encoding="utf-8"))'
+
+      - name: Check bash syntax of all tracked shell files
+        run: |
+          set -euo pipefail
+          while IFS= read -r f; do
+            bash -n "$f"
+          done < <(git ls-files '*.sh')
+
+      - name: ShellCheck previous five
+        run: |
+          set -euo pipefail
+          shellcheck -S warning \
+            xray-manager-subscription.sh \
+            xray-core.sh \
+            xray-menu-new.sh \
+            tests/integration-test.sh \
+            tests/run-tests.sh
+
+      - name: Unit suite (root)
+        run: |
+          set -euo pipefail
+          export TMPDIR=/tmp
+          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+          sudo -E env PATH="$PATH" bash tests/run-tests.sh all 2>&1 | tee unit.log
+          line=$(grep -E '^PASS=*** FAIL=0 DEFERRED=0$' unit.log | tail -1)
+          if [[ -z "$line" ]]; then
+            echo "Unexpected unit final line:"
+            tail -80 unit.log
+            exit 1
+          fi
+
+      - name: Integration suite
+        run: |
+          set -euo pipefail
+          export TMPDIR=/tmp
+          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+          bash tests/integration-test.sh 2>&1 | tee integration.log
+          line=$(grep -E '^INTEGRATION PASS=*** FAIL=0$' integration.log | tail -1)
+          if [[ -z "$line" ]]; then
+            echo "Unexpected integration final line:"
+            tail -80 integration.log
+            exit 1
+          fi
+
+      - name: Check test leftovers
+        run: |
+          set -euo pipefail
+          left=$(find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' \) 2>/dev/null | wc -l)
+          if [[ "$left" -ne 0 ]]; then
+            echo "Test leftovers found:"
+            find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' \) 2>/dev/null
+            exit 1
+          fi

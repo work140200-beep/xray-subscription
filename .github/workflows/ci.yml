@@ -80,7 +80,8 @@ jobs:
             xray-core.sh \
             xray-menu-new.sh \
             tests/integration-test.sh \
-            tests/run-tests.sh
+            tests/run-tests.sh \
+            tests/install-wizard-test.sh
 
       - name: Unit suite (root)
         run: |
@@ -108,12 +109,25 @@ jobs:
             exit 1
           fi
 
+      - name: Install wizard integration (Linux)
+        run: |
+          set -euo pipefail
+          export TMPDIR=/tmp
+          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+          bash tests/install-wizard-test.sh 2>&1 | tee wizard.log
+          line=$(grep -E '^WIZARD TEST PASS=[0-9]+ FAIL=0 DEFERRED=0$' wizard.log | tail -1)
+          if [[ -z "$line" ]]; then
+            echo "Unexpected wizard integration final line:"
+            tail -80 wizard.log
+            exit 1
+          fi
+
       - name: Check test leftovers
         run: |
           set -euo pipefail
-          left=$(find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' \) 2>/dev/null | wc -l)
+          left=$(find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' \) 2>/dev/null | wc -l)
           if [[ "$left" -ne 0 ]]; then
             echo "Test leftovers found:"
-            find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' \) 2>/dev/null
+            find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' \) 2>/dev/null
             exit 1
           fi

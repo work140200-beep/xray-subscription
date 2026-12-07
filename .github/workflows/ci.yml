@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, 'fix/**']
   workflow_dispatch:
 
 permissions:
@@ -81,7 +81,8 @@ jobs:
             xray-menu-new.sh \
             tests/integration-test.sh \
             tests/run-tests.sh \
-            tests/install-wizard-test.sh
+            tests/install-wizard-test.sh \
+            tests/tls-subs-test.sh
 
       - name: Unit suite (root)
         run: |
@@ -122,12 +123,25 @@ jobs:
             exit 1
           fi
 
+      - name: TLS/subscription verification (Linux)
+        run: |
+          set -euo pipefail
+          export TMPDIR=/tmp
+          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+          bash tests/tls-subs-test.sh 2>&1 | tee tls-subs.log
+          line=$(grep -E '^TLS/SUBS PASS=*** FAIL=0 DEFERRED=0' tls-subs.log | tail -1)
+          if [[ -z "$line" ]]; then
+            echo "Unexpected TLS/subs final line:"
+            tail -80 tls-subs.log
+            exit 1
+          fi
+
       - name: Check test leftovers
         run: |
           set -euo pipefail
-          left=$(find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' \) 2>/dev/null | wc -l)
+          left=$(find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' -o -name 'tls-subs.*' \) 2>/dev/null | wc -l)
           if [[ "$left" -ne 0 ]]; then
             echo "Test leftovers found:"
-            find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' \) 2>/dev/null
+            find /tmp -maxdepth 1 \( -name 'media-tx.*' -o -name 'media-fp.*' -o -name 'xray-unit.*' -o -name 'xray-integration.*' -o -name 'xw-wizard.*' -o -name 'tls-subs.*' \) 2>/dev/null
             exit 1
           fi

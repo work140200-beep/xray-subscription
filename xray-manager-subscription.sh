@@ -14,12 +14,23 @@ ROOT_DIR="${XRAY_ETC:-/usr/local/etc/xray}"
 BIN_DIR="${XRAY_BIN_DIR:-/usr/local/bin}"
 CONFIG_FILE="${XRAY_CONFIG_FILE:-$ROOT_DIR/config.json}"
 SUBS_DIR="$ROOT_DIR/subscriptions"
-SUBS_WEBROOT="/var/www/xray-subscriptions"
-ACME_WEBROOT="/var/www/xray-acme"
+SUBS_WEBROOT="${SUBS_WEBROOT:-/var/www/xray-subscriptions}"
+ACME_WEBROOT="${ACME_WEBROOT:-/var/www/xray-acme}"
 TLS_DIR="$ROOT_DIR/tls"
-BACKUP_ROOT="/root/xray-manager-backups"
-CERT_LOG="/var/log/xray-certbot.log"
-RENEW_LOG="/var/log/xray-certbot-renew.log"
+BACKUP_ROOT="${BACKUP_ROOT:-/root/xray-manager-backups}"
+CERT_LOG="${CERT_LOG:-/var/log/xray-certbot.log}"
+RENEW_LOG="${RENEW_LOG:-/var/log/xray-certbot-renew.log}"
+# Overridable roots make the installer testable and keep an isolated run away
+# from the host's /etc, /var/www and /usr/local trees.
+HY2_ETC="${HY2_ETC:-/etc/hysteria}"
+HY2_BIN="${HY2_BIN:-/usr/local/bin/hysteria}"
+SYSTEMD_SYSTEM="${SYSTEMD_SYSTEM:-/etc/systemd/system}"
+LE_RENEWAL_DIR="${LE_RENEWAL_DIR:-/etc/letsencrypt/renewal}"
+LE_RENEWAL_HOOKS="${LE_RENEWAL_HOOKS:-/etc/letsencrypt/renewal-hooks/deploy}"
+LE_LIVE="${LE_LIVE:-/etc/letsencrypt/live}"
+SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
+SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 TMP_FILES=()
 ROLLBACK_DIR=""
 INSTALL_COMMITTED=0
@@ -224,33 +235,83 @@ diagnostics_menu() {
 }
 
 change_transports_menu() {
-    local state choice answer
+    local state choice answer mode existing removals svc is_replace=0 tbackup=""
     state=$(main_menu_state)
     if [[ "$state" != installed ]]; then
         note "Нет установленной конфигурации — используйте пункт 2 главного меню."
         return 0
     fi
-    note "Текущие транспорты: $(installed_transports)"
-    note "1) VLESS TCP  2) VLESS XHTTP  3) Hysteria2  4) Все три  0) Отмена"
-    read -rp "Введите комбинацию: " choice || return 0
-    [[ "$choice" == 0 ]] && return 0
-    SEL_TCP=0; SEL_XHTTP=0; SEL_HY2=0
-    parse_transport_selection "$choice" || { note "Некорректный выбор."; return 1; }
+    existing=$(installed_transports)
+    note "Текущие транспорты: $existing"
+    note ""
+    note "1) ДОБАВИТЬ транспорт(ы) и сохранить уже работающие (рекомендуется при повторной установке)"
+    note "2) ЗАМЕНИТЬ полный набор транспортов (с явным списком отключения)"
+    note "0) Отмена"
+    read -rp "Режим [1]: " mode
+    [[ "$mode" == 0 ]] && return 0
+    [[ -z "$mode" || "$mode" == 1 ]] || is_replace=1
+    if [[ "$is_replace" == 0 ]]; then
+        note ""
+        note "1) VLESS TCP  2) VLESS XHTTP  3) Hysteria2  4) Все три  0) Отмена"
+        read -rp "Добавить комбинацию: " choice || return 0
+        [[ "$choice" == 0 ]] && return 0
+        parse_transport_selection "$choice" add "$(installed_transports_raw)" \
+            || { note "Некорректный выбор."; return 1; }
+    else
+        note ""
+        note "Итоговый набор (это заменит текущие): 1) VLESS TCP  2) VLESS XHTTP  3) Hysteria2  4) Все три"
+        read -rp "Введите комбинацию: " choice || return 0
+        [[ "$choice" == 0 ]] && return 0
+        parse_transport_selection "$choice" replace \
+            || { note "Некорректный выбор."; return 1; }
+    fi
+    # removals is computed from the FINAL set, never from the new selection.
+    removals=$(services_to_disable "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2")
+    if [[ -n "$removals" ]]; then
+        if [[ "$is_replace" == 0 ]]; then
+            note "Внутренняя ошибка: добавление не может отключать транспорты. Изменения не применены."
+            return 1
+        fi
+        note ""
+        note "Будет ОТКЛЮЧЕНО (полный набор не содержит эти транспорты):"
+        for svc in $removals; do note "  - $svc"; done
+        read -rp "Подтвердить отключение? [y/N]: " answer
+        if [[ "$answer" != y && "$answer" != Y ]]; then
+            note "Отменено: ни конфигурация, ни службы не изменены."
+            return 0
+        fi
+    fi
     read -rp "Применить изменения к конфигурации и службам? [y/N]: " answer
     if [[ "$answer" != y && "$answer" != Y ]]; then
         note "Изменения не применены."
         return 0
     fi
-    [[ -f "$CONFIG_FILE" ]] && cp -a "$CONFIG_FILE" "${CONFIG_FILE}.transport-backup.$(date +%Y%m%d%H%M%S)"
+    [[ -f "$CONFIG_FILE" ]] && tbackup="${CONFIG_FILE}.transport-backup.$(date +%Y%m%d%H%M%S)" && cp -a "$CONFIG_FILE" "$tbackup"
     settings_set sel_tcp "$SEL_TCP"; settings_set sel_xhttp "$SEL_XHTTP"; settings_set sel_hy2 "$SEL_HY2"
     load_settings_from_file
-    sync_all_services || { note "Не удалось пересобрать конфигурации."; return 1; }
+    if ! sync_all_services; then
+        note "Не удалось пересобрать конфигурации. Восстанавливаю резервную копию конфигурации."
+        [[ -n "$tbackup" && -f "$tbackup" ]] && cp -a "$tbackup" "$CONFIG_FILE" 2>/dev/null || true
+        return 1
+    fi
+    # Enable/restart every service that is in the FINAL set. A service that
+    # remains must be restarted even if it was disabled before.
     if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
+        systemctl enable xray >/dev/null 2>&1 || true
         systemctl restart xray >/dev/null 2>&1 || note "Не удалось перезапустить xray."
     fi
     if [[ "$SEL_HY2" == 1 ]]; then
+        systemctl enable hysteria-server >/dev/null 2>&1 || true
         systemctl restart hysteria-server >/dev/null 2>&1 || note "Не удалось перезапустить hysteria-server."
     fi
+    # Only a deliberate full replacement may disable the other service.
+    if [[ "$is_replace" == 1 ]]; then
+        for svc in $removals; do
+            systemctl disable --now "$svc" >/dev/null 2>&1 || note "Не удалось отключить $svc."
+        done
+    fi
+    note "Итоговые транспорты: $SEL_DESC"
+    if [[ -n "$removals" ]]; then note "Отключены: $removals"; fi
     note "Транспорты обновлены."
 }
 
@@ -359,30 +420,91 @@ new_uuid() {
 }
 
 # ── Transport selection ──────────────────────────────────────────────────────
-# Sets SEL_TCP, SEL_XHTTP, SEL_HY2 (0/1) and SEL_DESC.
-parse_transport_selection() {
-    local raw="${1:-}" item n=0
-    SEL_TCP=0; SEL_XHTTP=0; SEL_HY2=0; SEL_DESC=""
-    [[ -n "$raw" ]] || core_err "Пустой выбор транспорта." || return 1
-    [[ "$raw" != "0" ]] || core_err "Выход по запросу пользователя." || return 1
+# Prints "t x h" for a selection string. Used by both the parser and the
+# installer so the "add" and "replace" models cannot drift apart.
+transport_bits() {
+    local raw="${1:-}" item n=0 t=0 x=0 h=0
+    [[ -n "$raw" ]] || { core_err "Пустой выбор транспорта."; return 1; }
+    [[ "$raw" != "0" ]] || { core_err "Выход по запросу пользователя."; return 1; }
     local IFS=','
     for item in $raw; do
         item="${item//[[:space:]]/}"
         case "$item" in
-            1) SEL_TCP=$((SEL_TCP+1)) ;;
-            2) SEL_XHTTP=$((SEL_XHTTP+1)) ;;
-            3) SEL_HY2=$((SEL_HY2+1)) ;;
-            4) SEL_TCP=$((SEL_TCP+1)); SEL_XHTTP=$((SEL_XHTTP+1)); SEL_HY2=$((SEL_HY2+1)) ;;
+            1) t=$((t+1)) ;;
+            2) x=$((x+1)) ;;
+            3) h=$((h+1)) ;;
+            4) t=$((t+1)); x=$((x+1)); h=$((h+1)) ;;
             *) core_err "Неизвестное значение '$item' (допустимо 1, 2, 3, 4)." || return 1 ;;
         esac
         n=$((n+1))
     done
-    (( SEL_TCP <= 1 && SEL_XHTTP <= 1 && SEL_HY2 <= 1 )) || core_err "Дубликаты в выборе транспорта." || return 1
-    (( SEL_TCP == 1 || SEL_XHTTP == 1 || SEL_HY2 == 1 )) || core_err "Не выбран ни один транспорт." || return 1
-    SEL_DESC=""
-    [[ "$SEL_TCP" == 1 ]] && SEL_DESC="VLESS TCP"
-    [[ "$SEL_XHTTP" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }VLESS XHTTP"
-    [[ "$SEL_HY2" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }Hysteria2"
+    (( t <= 1 && x <= 1 && h <= 1 )) || { core_err "Дубликаты в выборе транспорта." || true; return 1; }
+    (( t == 1 || x == 1 || h == 1 )) || { core_err "Не выбран ни один транспорт."; return 1; }
+    printf '%s %s %s\n' "$t" "$x" "$h"
+}
+
+# Sets SEL_TCP, SEL_XHTTP, SEL_HY2 (0/1) and SEL_DESC.
+# Usage: parse_transport_selection RAW [add|replace] [EXISTING_RAW]
+#   add      — OR the requested transport(s) with EXISTING_RAW (idempotent);
+#              this is the default installer model for reinstall/change menu.
+#   replace  — RAW is the complete final set (legacy behaviour).
+# The final set is non-empty in both modes. SEL_ADDED_DESC describes only the
+# newly added transports; SEL_DESC describes the complete final set.
+parse_transport_selection() {
+    local raw="${1:-}" mode="${2:-add}" existing="${3:-}"
+    local et ex eh nt nx nh bits
+    case "$mode" in
+        add|replace) ;;
+        *) core_err "Режим выбора транспорта должен быть add или replace."; return 1 ;;
+    esac
+    SEL_TCP=0; SEL_XHTTP=0; SEL_HY2=0; SEL_DESC=""; SEL_ADDED_DESC=""; SEL_ADDED_BITS=""
+    if [[ "$mode" == add ]]; then
+        if [[ -z "$existing" || "$existing" == "0" ]]; then
+            et=0; ex=0; eh=0
+        else
+            bits=$(transport_bits "$existing" 2>&1) || { printf '%s\n' "$bits" >&2; return 1; }
+            read -r et ex eh <<< "$bits"
+        fi
+    else
+        et=0; ex=0; eh=0
+    fi
+    bits=$(transport_bits "$raw" 2>&1) || { printf '%s\n' "$bits" >&2; return 1; }
+    read -r nt nx nh <<< "$bits"
+    # In add mode the requested bits may repeat what is already installed;
+    # that is an idempotent no-op, not a duplicate.
+    if [[ "$mode" == add ]]; then
+        (( nt == 1 && et == 1 )) && added=1
+        (( nx == 1 && ex == 1 )) && added=1
+        (( nh == 1 && eh == 1 )) && added=1
+    fi
+    SEL_TCP=$(( et | nt )); SEL_XHTTP=$(( ex | nx )); SEL_HY2=$(( eh | nh ))
+    # Build the final description and the added-only description.
+    local f_new=""
+    [[ "$SEL_TCP" == 1 ]] && f_new="${f_new:+$f_new + }VLESS TCP"
+    [[ "$SEL_XHTTP" == 1 ]] && f_new="${f_new:+$f_new + }VLESS XHTTP"
+    [[ "$SEL_HY2" == 1 ]] && f_new="${f_new:+$f_new + }Hysteria2"
+    SEL_DESC="$f_new"
+    local a_new=""
+    if (( nt == 1 && et == 0 )); then a_new="VLESS TCP"; fi
+    if (( nx == 1 && ex == 0 )); then a_new="${a_new:+$a_new + }VLESS XHTTP"; fi
+    if (( nh == 1 && eh == 0 )); then a_new="${a_new:+$a_new + }Hysteria2"; fi
+    SEL_ADDED_DESC="$a_new"
+    SEL_ADDED_BITS=""
+    (( nt == 1 && et == 0 )) && SEL_ADDED_BITS="${SEL_ADDED_BITS:+1,}1"
+    (( nx == 1 && ex == 0 )) && SEL_ADDED_BITS="${SEL_ADDED_BITS:+1,}2"
+    (( nh == 1 && eh == 0 )) && SEL_ADDED_BITS="${SEL_ADDED_BITS:+1,}3"
+    return 0
+}
+
+# Final-set model: print services that must be disabled because their transport
+# is absent from the FINAL configuration. A service is never disabled when its
+# transport remains selected. The installer must call this with the final set,
+# not with the new selection from a menu.
+services_to_disable() {
+    local st="${1:-0}" sx="${2:-0}" sh="${3:-0}" out=""
+    [[ "$st" == 1 || "$sx" == 1 ]] || out="xray"
+    [[ "$sh" == 1 ]] || out="${out:+$out }hysteria-server"
+    [[ -n "$out" ]] && printf '%s\n' "$out"
     return 0
 }
 
@@ -519,7 +641,7 @@ gen_xray_config() {
     [[ -n "$clients_json" ]] || clients_json='[]'
     local filter
     filter=$(cat <<'JQEOF'
-def tc($net): (if $security == "tls" then {
+def tc($net; $sec): (if $sec == "tls" then {
     certificates: [{certificateFile: $cert, keyFile: $key}],
     serverName: $domain,
     # Xray requires ALPN http/1.1 when TCP+TLS fallbacks are present.
@@ -528,7 +650,7 @@ def tc($net): (if $security == "tls" then {
     rejectUnknownSni: true,
     useSystemCA: false
   } else null end);
-def rc: (if $security == "reality" then {
+def rc($sec): (if $sec == "reality" then {
     show: false,
     target: ("127.0.0.1:" + ($mport|tostring)),
     xver: 0,
@@ -538,12 +660,12 @@ def rc: (if $security == "reality" then {
     spiderX: "/"
   } else null end);
 def clients_for($flow): [$clients[] | {email: .email, id: .uuid, flow: $flow}];
-def stream($net; $flow):
+def stream($net; $flow; $sec):
   ({
     network: $net,
-    security: $security,
-    tlsSettings: tc($net),
-    realitySettings: rc,
+    security: $sec,
+    tlsSettings: tc($net; $sec),
+    realitySettings: rc($sec),
     xhttpSettings: (if $net == "xhttp" then {path: $path, host: $domain, mode: "auto"} else null end),
     tcpSettings: (if $net == "tcp" then {header: {type: "none"}} else null end)
   } | with_entries(select(.value != null)));
@@ -563,14 +685,14 @@ def stream($net; $flow):
     (if $st == 1 then [{
       tag: "vless-tcp", listen: "0.0.0.0", port: $tp, protocol: "vless",
       settings: ({clients: clients_for("xtls-rprx-vision"), decryption: "none"}
-        + (if $media == 1 and $security == "tls" then {fallbacks: [{dest: $mhttp}]} else {} end)),
-      streamSettings: stream("tcp"; "vision"),
+        + (if $media == 1 and $security_tcp == "tls" then {fallbacks: [{dest: $mhttp}]} else {} end)),
+      streamSettings: stream("tcp"; "vision"; $security_tcp),
       sniffing: {enabled: true, destOverride: ["http", "tls"]}
     }] else [] end)
     + (if $sx == 1 then [{
       tag: "vless-xhttp", listen: "0.0.0.0", port: $xp, protocol: "vless",
       settings: {clients: clients_for(""), decryption: "none"},
-      streamSettings: stream("xhttp"; "none"),
+      streamSettings: stream("xhttp"; "none"; $security_xhttp),
       sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
     }] else [] end)
   ),
@@ -587,7 +709,10 @@ JQEOF
         --argjson st "$st" --argjson sx "$sx" --argjson sh "$sh" \
         --argjson tp "${PLAN_TCP_PORT:-0}" --argjson xp "${PLAN_XHTTP_PORT:-0}" \
         --argjson clients "$clients_json" \
-        --arg security "${SECURITY:-tls}" --arg domain "${DOMAIN:-}" \
+        --arg security "${SECURITY:-tls}" \
+        --arg security_tcp "${SECURITY_TCP:-${SECURITY:-tls}}" \
+        --arg security_xhttp "${SECURITY_XHTTP:-${SECURITY:-tls}}" \
+        --arg domain "${DOMAIN:-}" \
         --arg cert "${CERT_FILE:-}" --arg key "${KEY_FILE:-}" \
         --arg priv "${REALITY_PRIVATE:-}" --argjson sids "${SHORT_IDS_JSON:-[]}" \
         --arg path "${MASK_PATH:-/}" --argjson mport "${MASK_LOCAL_PORT:-8444}" \
@@ -985,18 +1110,171 @@ server_state() {
 }
 
 installed_transports() {
-    local t=0 x=0 h=0
-    if declare -F settings_get >/dev/null 2>&1; then
-        t=$(settings_get sel_tcp 2>/dev/null || echo 0)
-        x=$(settings_get sel_xhttp 2>/dev/null || echo 0)
-        h=$(settings_get sel_hy2 2>/dev/null || echo 0)
-    else
-        local s="${SETTINGS:-$XRAY_ETC/.settings}"
-        t=$(awk -F': ' '$1=="sel_tcp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
-        x=$(awk -F': ' '$1=="sel_xhttp"{print $2;exit}' "$s" 2>/dev/null || echo 0)
-        h=$(awk -F': ' '$1=="sel_hy2"{print $2;exit}' "$s" 2>/dev/null || echo 0)
+    local s="${SETTINGS_FILE:-$XRAY_ETC/.settings}"
+    local t="" x="" h="" has_settings=0
+    if [[ -f "$s" ]] && grep -q '^sel_' "$s" 2>/dev/null; then
+        has_settings=1
+        t=$(settings_get sel_tcp 2>/dev/null || true)
+        x=$(settings_get sel_xhttp 2>/dev/null || true)
+        h=$(settings_get sel_hy2 2>/dev/null || true)
+    fi
+    # Fallback for a legacy/missing .settings: derive the actual transports
+    # from the generated configs instead of silently pretending there are none.
+    if [[ "$has_settings" == 0 ]]; then
+        if [[ -f "${CONFIG_FILE:-$XRAY_ETC/config.json}" ]] && declare -F jq >/dev/null 2>&1; then
+            t=$("$JQ_BIN" -r '[.inbounds[]? | select(.protocol=="vless" and ((.streamSettings.network // "tcp")=="tcp"))] | length' \
+                "${CONFIG_FILE:-$XRAY_ETC/config.json}" 2>/dev/null || echo 0)
+            x=$("$JQ_BIN" -r '[.inbounds[]? | select(.protocol=="vless" and ((.streamSettings.network // "tcp")=="xhttp"))] | length' \
+                "${CONFIG_FILE:-$XRAY_ETC/config.json}" 2>/dev/null || echo 0)
+        fi
+        if [[ -f "${HY2_CONFIG_FILE:-$HY2_ETC/config.yaml}" ]]; then h=1; fi
     fi
     printf 'tcp=%s xhttp=%s hy2=%s\n' "${t:-0}" "${x:-0}" "${h:-0}"
+}
+
+# Existing state in the compact selection syntax used by
+# parse_transport_selection: "1,2" (tcp+xhttp), "3", or empty for none.
+# This lets the installer add to the live set without confusing the display
+# format (tcp=... xhttp=... hy2=...) with a selection string.
+installed_transports_raw() {
+    local line t x h out=""
+    line=$(installed_transports)
+    t=$(sed -n 's/^tcp=\([01]\).*/\1/p' <<< "$line")
+    x=$(sed -n 's/^.*xhttp=\([01]\).*/\1/p' <<< "$line")
+    h=$(sed -n 's/^.*hy2=\([01]\).*/\1/p' <<< "$line")
+    (( ${t:-0} == 1 )) && out="1"
+    (( ${x:-0} == 1 )) && out="${out:+$out,}2"
+    (( ${h:-0} == 1 )) && out="${out:+$out,}3"
+    printf '%s\n' "$out"
+}
+
+# Returns the streamSettings.security of an existing VLESS inbound ("tcp" or
+# "xhttp"), or empty when the inbound/setting is absent. Used to preserve a
+# live transport's protection when adding a different VLESS transport.
+existing_inbound_security() {
+    local net="${1:-}" tag
+    [[ -f "${CONFIG_FILE:-}" ]] || return 0
+    case "$net" in
+        tcp) tag="vless-tcp" ;;
+        xhttp) tag="vless-xhttp" ;;
+        *) return 0 ;;
+    esac
+    "$JQ_BIN" -r --arg tag "$tag" \
+        '[.inbounds[]? | select(.tag==$tag) | (.streamSettings.security // empty)] | first // empty' \
+        "$CONFIG_FILE" 2>/dev/null || true
+}
+
+# ── Detection of an existing, installer-managed Nginx/ACME setup ─────────────
+# Returns 0 always and sets ACME_MODE/ACME_WEBROOT plus the media/subscription
+# ownership flags. The modes are:
+#   managed-nginx     — the installed Nginx/ACME vhosts are the installer's;
+#                      reuse their Nginx and webroot, never create a duplicate.
+#   own-nginx         — no managed vhosts and port 80 is free; install our own.
+#   existing-webroot  — something occupies port 80 and is not proven to be ours;
+#                      use the caller's explicit webroot and never edit Nginx.
+# Ownership is a conjunction: settings + ACME vhost content + enabled symlink
+# identity + (when present) media/subscription vhosts. A file name alone is
+# never sufficient, and a partial/foreign vhost makes the setup "not managed".
+_installer_site_content() { # avail enab name
+    local avail="${1:-}" enab="${2:-}" name="${3:-}"
+    local site="$avail/$name" link="$enab/$name" target
+    if [[ -L "$link" ]]; then
+        target=$(readlink -f "$link" 2>/dev/null || readlink "$link" 2>/dev/null || true)
+        if [[ -f "$site" && -n "$target" && ! "$site" -ef "$target" ]]; then
+            return 1
+        fi
+        [[ -n "$target" && -f "$target" ]] && cat "$target"
+        return 0
+    fi
+    if [[ -f "$site" ]]; then cat "$site"; return 0; fi
+    if [[ -f "$link" ]]; then cat "$link"; return 0; fi
+    return 1
+}
+
+_acme_port80_in_use() {
+    if declare -F port_in_use >/dev/null 2>&1; then port_in_use tcp 80; return $?; fi
+    if have ss; then ss -lnt 2>/dev/null | grep -Eq ':80[[:space:]]'; return $?; fi
+    (exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null && { exec 3>&- 3<&-; return 0; }
+    return 1
+}
+
+_detect_acme_managed() { # domain webroot media_dir subs_webroot subs_port
+    local domain="$1" webroot="$2" media_dir="$3" subs_webroot="$4" subs_port="$5"
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+    local enab="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+    local acme media subs media_state=absent subs_state=absent
+    acme=$(_installer_site_content "$avail" "$enab" xray-acme) || acme=""
+    media=$(_installer_site_content "$avail" "$enab" xray-media-portal) || media=""
+    subs=$(_installer_site_content "$avail" "$enab" xray-subscriptions) || subs=""
+    [[ -n "$media" ]] && media_state=present
+    [[ -n "$subs" ]] && subs_state=present
+    # ACME vhost must name the installed domain and serve the installed webroot,
+    # and must contain the ACME HTTP-01 location. A legacy vhost without a
+    # marker is still accepted on this content evidence.
+    [[ -n "$acme" && -n "$domain" && -n "$webroot" ]] || return 1
+    grep -Fq "server_name $domain" <<<"$acme" || return 1
+    grep -Fq "root $webroot;" <<<"$acme" || return 1
+    grep -Fq '.well-known/acme-challenge' <<<"$acme" || return 1
+    # A media vhost, if present, must be this installer's portal (marker or the
+    # exact local listener/root). A foreign one means the mixed setup is not
+    # safely ours to reuse.
+    if [[ "$media_state" == present ]]; then
+        if grep -Fq '# managed by xray-subscription (xray-media-portal)' <<<"$media"; then
+            :
+        elif grep -Fq "listen 127.0.0.1:${MEDIA_HTTP_PORT:-8080}" <<<"$media" \
+             && grep -Fq "root $media_dir;" <<<"$media"; then
+            :
+        else
+            return 1
+        fi
+    fi
+    # A subscription vhost, if present, must be on the configured subscription
+    # port and root and serve /sub/. It is what keeps port 9443 working.
+    if [[ "$subs_state" == present ]]; then
+        grep -Fq "listen $subs_port ssl" <<<"$subs" || return 1
+        grep -Fq "root $subs_webroot;" <<<"$subs" || return 1
+        grep -Fq '/sub/' <<<"$subs" || return 1
+    fi
+    return 0
+}
+
+detect_acme_mode() {
+    local settings="${SETTINGS_FILE:-$XRAY_ETC/.settings}"
+    local domain webroot media_dir subs_webroot subs_port
+    domain=$(settings_get domain 2>/dev/null || true)
+    webroot=$(settings_get acme_webroot 2>/dev/null || true)
+    subs_port=$(settings_get subs_port 2>/dev/null || true)
+    [[ -n "$subs_port" ]] || subs_port="${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}}"
+    media_dir="${MEDIA_PORTAL_DIR:-/var/www/xray-media-portal}"
+    subs_webroot="${SUBS_WEBROOT:-/var/www/xray-subscriptions}"
+    # Normalise one trailing slash for comparisons; "/" stays "/".
+    [[ "$webroot" == / ]] || webroot="${webroot%/}"
+    [[ "$media_dir" == / ]] || media_dir="${media_dir%/}"
+    [[ "$subs_webroot" == / ]] || subs_webroot="${subs_webroot%/}"
+    ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0; ACME_SUBS_MANAGED=0
+    ACME_DETECT_REASON=""
+    if _detect_acme_managed "$domain" "$webroot" "$media_dir" "$subs_webroot" "$subs_port" \
+       && have nginx \
+       && { systemctl is-active --quiet nginx 2>/dev/null || _acme_port80_in_use; }; then
+        ACME_MODE="managed-nginx"
+        ACME_WEBROOT="$webroot"
+        [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
+            "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-media-portal 2>/dev/null)" ]] \
+            && ACME_MEDIA_MANAGED=1
+        [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
+            "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-subscriptions 2>/dev/null)" ]] \
+            && ACME_SUBS_MANAGED=1
+        ACME_DETECT_REASON="управляемый Nginx/ACME найден по settings + содержимому vhost + symlink"
+        return 0
+    fi
+    if _acme_port80_in_use; then
+        ACME_MODE="existing-webroot"
+        ACME_DETECT_REASON="порт 80 занят веб-сервером, который не доказано принадлежит установщику"
+    else
+        ACME_MODE="own-nginx"
+        ACME_DETECT_REASON="порт 80 свободен и управляемых vhost не найдено"
+    fi
+    return 0
 }
 
 # A config is usable for cascade edits only when JSON parses, arrays exist,
@@ -2285,8 +2563,9 @@ verify_served_cert_after_issue() {
         core_err "curl не найден — обязательная проверка HTTPS-endpoint невозможна."
         return 1
     }
-    # XRAY_SUBS_CERT_FILE is a test seam only; production leaves it unset.
-    cert="${XRAY_SUBS_CERT_FILE:-/etc/letsencrypt/live/$domain/fullchain.pem}"
+    # XRAY_SUBS_CERT_FILE and LE_LIVE are isolated-test seams; production leaves
+    # both unset and uses the standard Certbot lineage.
+    cert="${XRAY_SUBS_CERT_FILE:-${LE_LIVE:-/etc/letsencrypt/live}/$domain/fullchain.pem}"
     if [[ "$ws" == apache ]]; then
         p=$(settings_get apache_cert_file)
         [[ -n "$p" ]] || { core_err "Не задан apache_cert_file для проверки endpoint."; return 1; }
@@ -2465,12 +2744,29 @@ verify_existing_webroot() {
     have curl || { core_err "curl не найден для проверки webroot."; return 1; }
     [[ -n "$webroot" && -d "$webroot" ]] || { core_err "Каталог webroot не существует: $webroot"; return 1; }
     valid_server_domain "$domain" >/dev/null 2>&1 || { core_err "Некорректный домен для проверки webroot."; return 1; }
-    local ch_dir="$webroot/.well-known/acme-challenge" token="xray-acme-verify-$$" rc=1
-    mkdir -p "$ch_dir" || return 1
-    printf '%s\n' "$token" > "$ch_dir/$token"
-    if curl -fsS --max-time 10 "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null \
-       | grep -q "$token"; then rc=0; fi
-    rm -f "$ch_dir/$token"
+    local ch_dir="$webroot/.well-known/acme-challenge" token="xray-acme-verify-$$" rc=1 preexist=0
+    [[ -d "$ch_dir" ]] && preexist=1
+    if ! mkdir -p "$ch_dir"; then
+        core_err "Не удалось создать каталог challenge: $ch_dir"; return 1
+    fi
+    if ! printf '%s\n' "$token" > "$ch_dir/$token"; then
+        rm -f "$ch_dir/$token" 2>/dev/null || true
+        [[ "$preexist" == 1 ]] || rmdir "$ch_dir" 2>/dev/null || true
+        core_err "Не удалось записать challenge-файл в $ch_dir"; return 1
+    fi
+    local -a curl_args=(-fsS --max-time 10)
+    # Isolated-test seam: point the public hostname at a local server so the
+    # full wizard suite can exercise HTTP-01 without real DNS.
+    [[ -n "${ACME_VERIFY_RESOLVE:-}" ]] && curl_args+=(--resolve "$domain:80:$ACME_VERIFY_RESOLVE")
+    if curl "${curl_args[@]}" "http://$domain/.well-known/acme-challenge/$token" 2>/dev/null \
+       | grep -Fq "$token"; then rc=0; fi
+    # Always remove the probe, including the failure paths above. The
+    # challenge directory itself is removed only when this call created it
+    # and it is empty (never delete a pre-existing foreign directory).
+    rm -f "$ch_dir/$token" 2>/dev/null || true
+    if [[ "$preexist" == 0 && -d "$ch_dir" ]]; then
+        rmdir "$ch_dir" 2>/dev/null || true
+    fi
     (( rc == 0 )) || core_err "HTTP-01 challenge недоступен: http://$domain/.well-known/acme-challenge/"
     return "$rc"
 }
@@ -2915,7 +3211,14 @@ load_settings_from_file() {
     PLAN_XHTTP_PORT=$(settings_get xhttp_port); PLAN_XHTTP_PORT="${PLAN_XHTTP_PORT:-0}"
     PLAN_HY2_PORT=$(settings_get hy2_port); PLAN_HY2_PORT="${PLAN_HY2_PORT:-0}"
     DOMAIN=$(settings_get domain); SECURITY=$(settings_get security)
-    SECURITY="${SECURITY:-tls}"
+        SECURITY="${SECURITY:-tls}"
+        # Per-transport protection: a reinstall must preserve an existing TLS or
+        # REALITY inbound separately when adding a different VLESS type.
+        SECURITY_TCP=$(settings_get security_tcp); SECURITY_TCP="${SECURITY_TCP:-$SECURITY}"
+        SECURITY_XHTTP=$(settings_get security_xhttp); SECURITY_XHTTP="${SECURITY_XHTTP:-$SECURITY}"
+        case "$SECURITY_TCP" in tls|reality) ;; *) SECURITY_TCP="$SECURITY" ;; esac
+        case "$SECURITY_XHTTP" in tls|reality) ;; *) SECURITY_XHTTP="$SECURITY" ;; esac
+        export SECURITY_TCP SECURITY_XHTTP
     CERT_FILE=$(settings_get cert_file); KEY_FILE=$(settings_get key_file)
     REALITY_PRIVATE=$(settings_get reality_private); REALITY_PUBLIC=$(settings_get reality_public)
     SHORT_ID=$(settings_get shortid); FP=$(settings_get fp); FP="${FP:-chrome}"
@@ -2962,13 +3265,14 @@ sync_all_services() {
 links_for_email() {
     local email="$1" uuid
     load_settings_from_file
+    local sec_tcp="${SECURITY_TCP:-$SECURITY}" sec_xhttp="${SECURITY_XHTTP:-$SECURITY}"
     uuid=$(users_get_uuid "$email") || return 1
     [[ -n "$uuid" ]] || { core_err "Пользователь '$email' не найден."; return 1; }
     if [[ "$SEL_TCP" == 1 ]]; then
-        build_vless_uri "$uuid" "$email" "$SECURITY" "tcp" "$PLAN_TCP_PORT"
+        build_vless_uri "$uuid" "$email" "$sec_tcp" "tcp" "$PLAN_TCP_PORT"
     fi
     if [[ "$SEL_XHTTP" == 1 ]]; then
-        build_vless_uri "$uuid" "$email" "$SECURITY" "xhttp" "$PLAN_XHTTP_PORT"
+        build_vless_uri "$uuid" "$email" "$sec_xhttp" "xhttp" "$PLAN_XHTTP_PORT"
     fi
     if [[ "$SEL_HY2" == 1 ]]; then
         build_hy2_uri "$email" "$uuid" "$PLAN_HY2_PORT"
@@ -2978,15 +3282,16 @@ links_for_email() {
 # Base64 body for a subscription file: only actual links, no empty ones.
 subscription_body() {
     local file="$1" email uuid out=""
+    local sec_tcp="${SECURITY_TCP:-$SECURITY}" sec_xhttp="${SECURITY_XHTTP:-$SECURITY}"
     load_settings_from_file
     [[ -f "$file" ]] || return 0
     while IFS=$'\t' read -r email uuid; do
         [[ -n "$uuid" ]] || continue
         if [[ "$SEL_TCP" == 1 ]]; then
-            out+="$(build_vless_uri "$uuid" "$email" "$SECURITY" "tcp" "$PLAN_TCP_PORT")"$'\n'
+            out+="$(build_vless_uri "$uuid" "$email" "$sec_tcp" "tcp" "$PLAN_TCP_PORT")"$'\n'
         fi
         if [[ "$SEL_XHTTP" == 1 ]]; then
-            out+="$(build_vless_uri "$uuid" "$email" "$SECURITY" "xhttp" "$PLAN_XHTTP_PORT")"$'\n'
+            out+="$(build_vless_uri "$uuid" "$email" "$sec_xhttp" "xhttp" "$PLAN_XHTTP_PORT")"$'\n'
         fi
         if [[ "$SEL_HY2" == 1 ]]; then
             out+="$(build_hy2_uri "$email" "$uuid" "$PLAN_HY2_PORT")"$'\n'
@@ -3152,7 +3457,9 @@ migration_plan() {
 
 # DNS helpers shared with the generated xrayctl (setdomain needs dns_a in its
 # own process). PY_BIN is overridable so isolated tests can stub resolution.
+# PUBLIC_IP / DNS_A_OVERRIDE / DNS_AAAA_OVERRIDE are isolated-test seams.
 public_ipv4() {
+    if [[ -n "${PUBLIC_IP:-}" ]]; then printf '%s\n' "$PUBLIC_IP"; return 0; fi
     local ip=""
     if have curl; then
         ip=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
@@ -3165,6 +3472,7 @@ public_ipv4() {
 }
 
 dns_a() {
+    if [[ -n "${DNS_A_OVERRIDE+x}" ]]; then printf '%s\n' "$DNS_A_OVERRIDE"; return 0; fi
     "$PY_BIN" - "$1" A <<'PY' 2>/dev/null
 import socket,sys
 try:
@@ -3175,6 +3483,7 @@ PY
 }
 
 dns_aaaa() {
+    if [[ -n "${DNS_AAAA_OVERRIDE+x}" ]]; then printf '%s\n' "$DNS_AAAA_OVERRIDE"; return 0; fi
     "$PY_BIN" - "$1" AAAA <<'PY' 2>/dev/null
 import socket,sys
 try:
@@ -3398,6 +3707,7 @@ external_sni_probe() {
     printf '%s\n' "$out" | sed -n '/Subject Alternative Name/,+1p'
 }
 have() { command -v "$1" >/dev/null 2>&1; }
+
 XRAY_CORE_EOF
 }
 
@@ -3427,37 +3737,6 @@ port_in_use() {
     else
         grep -Eiq ":[[:space:]]*0*${hex}[[:space:]]" /proc/net/tcp /proc/net/tcp6 2>/dev/null
     fi
-}
-
-public_ipv4() {
-    local ip=""
-    if have_cmd curl; then
-        ip=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
-    fi
-    if [[ -z "$ip" ]]; then
-        ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
-    fi
-    [[ -z "$ip" ]] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    printf '%s' "$ip"
-}
-
-dns_a() {
-    "$PY_BIN" - "$1" A <<'PY' 2>/dev/null
-import socket,sys
-try:
-    print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET)})))
-except Exception:
-    pass
-PY
-}
-dns_aaaa() {
-    "$PY_BIN" - "$1" AAAA <<'PY' 2>/dev/null
-import socket,sys
-try:
-    print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET6)})))
-except Exception:
-    pass
-PY
 }
 
 confirm() {
@@ -3526,6 +3805,22 @@ note "ОС: ${PRETTY_NAME:-$ID}"
 # ШАГ 2. Все ответы пользователя ДО каких-либо изменений
 # =============================================================================
 note ""
+note "===== Текущее состояние ====="
+EXISTING_STATE=$(installed_transports)
+EXISTING_RAW=$(installed_transports_raw)
+EXISTING_TCP=0; EXISTING_XHTTP=0; EXISTING_HY2=0
+read -r EXISTING_TCP EXISTING_XHTTP EXISTING_HY2 <<< \
+    "$(printf '%s\n' "$EXISTING_STATE" | sed -E 's/^tcp=([01]) xhttp=([01]) hy2=([01])$/\1 \2 \3/')"
+OLD_TCP_PORT=$(settings_get tcp_port 2>/dev/null || true); OLD_TCP_PORT="${OLD_TCP_PORT:-0}"
+OLD_XHTTP_PORT=$(settings_get xhttp_port 2>/dev/null || true); OLD_XHTTP_PORT="${OLD_XHTTP_PORT:-0}"
+OLD_HY2_PORT=$(settings_get hy2_port 2>/dev/null || true); OLD_HY2_PORT="${OLD_HY2_PORT:-0}"
+EXISTING_ANY=0
+[[ "$EXISTING_TCP" == 1 || "$EXISTING_XHTTP" == 1 || "$EXISTING_HY2" == 1 ]] && EXISTING_ANY=1
+note "Текущие транспорты: $EXISTING_STATE"
+if [[ "$EXISTING_ANY" == 1 ]]; then
+    note "Добавление сохраняет уже работающие транспорты. CLEAN (ниже) — отдельная полная замена."
+fi
+note ""
 note "===== Выбор транспортов ====="
 note "1) VLESS TCP"
 note "2) VLESS XHTTP"
@@ -3533,18 +3828,70 @@ note "3) Hysteria2 (QUIC, UDP)"
 note "4) Установить все три"
 note "0) Выход"
 read -rp "Введите комбинацию (например 1,3 или 4): " SELECTION
-parse_transport_selection "$SELECTION" || die "${CORE_ERR:-Некорректный выбор транспорта.}"
+if [[ "$EXISTING_ANY" == 1 ]]; then
+    # Add mode is the default for a reinstall: the user is adding a transport,
+    # not replacing the running set. The later MIGRATE/CLEAN choice decides
+    # whether this additive set is actually kept or discarded.
+    parse_transport_selection "$SELECTION" add "$EXISTING_RAW" \
+        || die "${CORE_ERR:-Некорректный выбор транспорта.}"
+else
+    parse_transport_selection "$SELECTION" replace \
+        || die "${CORE_ERR:-Некорректный выбор транспорта.}"
+fi
 note "Выбрано: $SEL_DESC"
+[[ -n "$SEL_ADDED_DESC" ]] && note "Будет добавлено: $SEL_ADDED_DESC"
 
+# Detect the existing web server before asking about the portal, so a
+# managed portal is preserved even when the operator answers "no" (removal is
+# an explicit admin action, never an installer side effect).
+ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0; ACME_SUBS_MANAGED=0
+ACME_DETECT_REASON=""
+if [[ "$EXISTING_ANY" == 1 ]]; then
+    detect_acme_mode
+    note "ACME-режим: $ACME_MODE — $ACME_DETECT_REASON"
+fi
 note ""
 read -rp "Enable Home Media Portal? [Y/n]: " media_ans
 MEDIA_ENABLED=0
-[[ -z "$media_ans" || "$media_ans" == "y" || "$media_ans" == "Y" ]] && MEDIA_ENABLED=1
+if [[ -z "$media_ans" || "$media_ans" == "y" || "$media_ans" == "Y" ]]; then
+    MEDIA_ENABLED=1
+    if [[ "$EXISTING_ANY" == 1 && "$ACME_MODE" == "managed-nginx" && "$ACME_MEDIA_MANAGED" == 1 ]]; then
+        note "Управляемый Home Media Portal найден; он будет сохранён и оставлен включённым."
+    fi
+else
+    # Answering "no" must not disable an already managed portal. Only a
+    # genuinely new portal can be skipped; an existing managed one is kept.
+    if [[ "$EXISTING_ANY" == 1 && "$ACME_MODE" == "managed-nginx" && "$ACME_MEDIA_MANAGED" == 1 ]]; then
+        MEDIA_ENABLED=1
+        note "Управляемый Home Media Portal сохранён (удаление — только явный запрос администратора)."
+    else
+        MEDIA_ENABLED=0
+    fi
+fi
 export MEDIA_ENABLED
 note "Home Media Portal: $([[ "$MEDIA_ENABLED" == 1 ]] && printf 'enabled' || printf 'disabled')"
 
-SECURITY="tls"
-if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
+# Preserve the per-transport live protection. A reinstall must not rewrite an
+# existing TLS inbound when adding a REALITY one (or vice versa): the final
+# Xray config may carry different security for TCP and XHTTP. The live config
+# is the source of truth when the inbound exists; .settings is the fallback.
+# A Hysteria2-only reinstall keeps both existing protections unchanged.
+OLD_SECURITY=$(settings_get security 2>/dev/null || true); OLD_SECURITY="${OLD_SECURITY:-tls}"
+OLD_SECURITY_TCP=$(settings_get security_tcp 2>/dev/null || true)
+OLD_SECURITY_XHTTP=$(settings_get security_xhttp 2>/dev/null || true)
+[[ -n "$OLD_SECURITY_TCP" ]] || OLD_SECURITY_TCP="$OLD_SECURITY"
+[[ -n "$OLD_SECURITY_XHTTP" ]] || OLD_SECURITY_XHTTP="$OLD_SECURITY"
+_live_tcp=$(existing_inbound_security tcp 2>/dev/null || true); [[ -n "$_live_tcp" ]] && OLD_SECURITY_TCP="$_live_tcp"
+_live_xhttp=$(existing_inbound_security xhttp 2>/dev/null || true); [[ -n "$_live_xhttp" ]] && OLD_SECURITY_XHTTP="$_live_xhttp"
+if [[ "$EXISTING_ANY" == 1 && ( "$EXISTING_TCP" == 1 || "$EXISTING_XHTTP" == 1 ) ]]; then
+    SECURITY="$OLD_SECURITY"
+else
+    SECURITY="tls"
+fi
+NEW_VLESS_ADDED=0
+[[ "$SEL_TCP" == 1 && "$EXISTING_TCP" == 0 ]] && NEW_VLESS_ADDED=1
+[[ "$SEL_XHTTP" == 1 && "$EXISTING_XHTTP" == 0 ]] && NEW_VLESS_ADDED=1
+if [[ "$NEW_VLESS_ADDED" == 1 ]]; then
     note ""
     note "===== Защита VLESS ====="
     note "1) TLS — настоящий сертификат Let's Encrypt (рекомендуется)"
@@ -3557,6 +3904,18 @@ if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
         note "REALITY + XHTTP официально поддерживается Xray (xtls.github.io/en/config/transport.html)."
         note "Совместимость установленной версии ядра будет проверена через xray run -test -config."
     fi
+    # Existing transports keep their live protection; only a newly added
+    # VLESS uses the selection just made. This makes TLS->REALITY and
+    # REALITY->TLS additions safe without changing the other inbound.
+    if [[ "$EXISTING_TCP" == 1 ]]; then SECURITY_TCP="$OLD_SECURITY_TCP"; else SECURITY_TCP="$SECURITY"; fi
+    if [[ "$EXISTING_XHTTP" == 1 ]]; then SECURITY_XHTTP="$OLD_SECURITY_XHTTP"; else SECURITY_XHTTP="$SECURITY"; fi
+    if [[ "$SECURITY_TCP" == reality || "$SECURITY_XHTTP" == reality ]]; then SECURITY="reality"; else SECURITY="tls"; fi
+    note "Защита итоговых VLESS: TCP=$SECURITY_TCP, XHTTP=$SECURITY_XHTTP (существующие сохраняются)."
+else
+    SECURITY_TCP="$OLD_SECURITY_TCP"
+    SECURITY_XHTTP="$OLD_SECURITY_XHTTP"
+    if [[ "$SECURITY_TCP" == reality || "$SECURITY_XHTTP" == reality ]]; then SECURITY="reality"; else SECURITY="tls"; fi
+    note "Защита существующих VLESS: TCP=$SECURITY_TCP, XHTTP=$SECURITY_XHTTP (без изменений)."
 fi
 
 note ""
@@ -3574,6 +3933,23 @@ fi
 
 port_defaults "$SEL_TCP" "$SEL_XHTTP" "$SEL_HY2"
 TCP_PORT="$DEF_TCP_PORT"; XHTTP_PORT="$DEF_XHTTP_PORT"; HY2_PORT="$DEF_HY2_PORT"
+# For an existing transport under a reinstall, the live port is the default.
+# Pressing Enter keeps it; a different value is an explicit change and is
+# applied only if the later MIGRATE choice keeps that transport.
+if [[ "$EXISTING_ANY" == 1 ]]; then
+    if [[ "$SEL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$OLD_TCP_PORT" =~ ^[1-9][0-9]*$ ]]; then
+        TCP_PORT="$OLD_TCP_PORT"
+        note "TCP-порт VLESS TCP сохраняется: $TCP_PORT (Enter — без изменений)."
+    fi
+    if [[ "$SEL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$OLD_XHTTP_PORT" =~ ^[1-9][0-9]*$ ]]; then
+        XHTTP_PORT="$OLD_XHTTP_PORT"
+        note "TCP-порт VLESS XHTTP сохраняется: $XHTTP_PORT (Enter — без изменений)."
+    fi
+    if [[ "$SEL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$OLD_HY2_PORT" =~ ^[1-9][0-9]*$ ]]; then
+        HY2_PORT="$OLD_HY2_PORT"
+        note "UDP-порт Hysteria2 сохраняется: $HY2_PORT (Enter — без изменений)."
+    fi
+fi
 note ""
 note "===== Порты (только для выбранных транспортов) ====="
 if [[ "$SEL_TCP" == 1 ]]; then
@@ -3654,27 +4030,43 @@ fi
 note ""
 note "===== Проверка портов ====="
 declare -a USED=()
-if [[ "$SEL_TCP" == 1 ]] && port_in_use tcp "$TCP_PORT"; then USED+=("TCP/$TCP_PORT"); fi
-if [[ "$SEL_XHTTP" == 1 ]] && port_in_use tcp "$XHTTP_PORT"; then USED+=("TCP/$XHTTP_PORT"); fi
-if [[ "$SEL_HY2" == 1 ]] && port_in_use udp "$HY2_PORT"; then USED+=("UDP/$HY2_PORT"); fi
+# An existing transport on its live port is this installer's own service,
+# not a foreign conflict: the final set preserves it and the restart will
+# rebind it. Only a new or changed port must be free.
+if [[ "$SEL_TCP" == 1 ]] && { [[ "$EXISTING_TCP" == 0 || "$TCP_PORT" != "$OLD_TCP_PORT" ]]; } && port_in_use tcp "$TCP_PORT"; then USED+=("TCP/$TCP_PORT"); fi
+if [[ "$SEL_XHTTP" == 1 ]] && { [[ "$EXISTING_XHTTP" == 0 || "$XHTTP_PORT" != "$OLD_XHTTP_PORT" ]]; } && port_in_use tcp "$XHTTP_PORT"; then USED+=("TCP/$XHTTP_PORT"); fi
+if [[ "$SEL_HY2" == 1 ]] && { [[ "$EXISTING_HY2" == 0 || "$HY2_PORT" != "$OLD_HY2_PORT" ]]; } && port_in_use udp "$HY2_PORT"; then USED+=("UDP/$HY2_PORT"); fi
 if [[ ${#USED[@]} -gt 0 ]]; then
     note "Уже заняты: ${USED[*]}"
     note "Освободите порты или выберите другие. Один и тот же номер для TCP и UDP допустим."
     die "Конфликт портов."
 fi
-if port_in_use tcp 80; then
-    ACME_MODE="existing-webroot"
-    note "Порт 80 занят — чужие службы останавливать не будем."
+# Определяем владельца/назначение уже работающего веб-сервера по
+# settings + содержимому vhost + symlink, а не по факту занятости порта 80.
+detect_acme_mode
+note "ACME-режим: $ACME_MODE — $ACME_DETECT_REASON"
+if [[ "$ACME_MODE" == "managed-nginx" ]]; then
+    ACME_WEBROOT=$(settings_get acme_webroot 2>/dev/null || true)
+    [[ -n "$ACME_WEBROOT" ]] || ACME_WEBROOT="/var/www/xray-acme"
+    note "Управляемый Nginx/ACME найден; webroot $ACME_WEBROOT будет переиспользован, дублирующий vhost не создаётся."
+elif [[ "$ACME_MODE" == "existing-webroot" ]]; then
+    if [[ "$MEDIA_ENABLED" == 1 ]]; then
+        if [[ "${ACME_MEDIA_MANAGED:-0}" == 1 ]]; then
+            die "Обнаружен управляемый Home Media Portal, но порт 80 обслуживает чужой веб-сервер. Смешанную схему безопаснее не менять: устраните конфликт или остановите установку."
+        fi
+        note "Home Media Portal не может быть безопасно настроен на чужом веб-сервере."
+        read -rp "Пропустить Home Media Portal? [y/N]: " skip_media
+        if [[ "$skip_media" == y || "$skip_media" == Y ]]; then
+            MEDIA_ENABLED=0
+            export MEDIA_ENABLED
+            note "Home Media Portal пропущен по явному решению пользователя; чужие конфигурации не изменены."
+        else
+            die "Установка прекращена до изменений: настройте отдельный веб-сервер или откажитесь от медиапортала."
+        fi
+    fi
 else
     ACME_MODE="own-nginx"
-    note "Порт 80 свободен — для ACME будет использован локальный nginx."
-fi
-if [[ "$MEDIA_ENABLED" == 1 && "$ACME_MODE" == "existing-webroot" ]]; then
-    note ""
-    note "Home Media Portal не может безопасно изменить чужой веб-сервер в режиме existing-webroot."
-    note "Медиапортал пропущен; чужие конфигурации не трогаются."
-    MEDIA_ENABLED=0
-    export MEDIA_ENABLED
+    note "Порт 80 свободен / управляемых vhost нет — будет создан локальный nginx и ACME vhost."
 fi
 
 # =============================================================================
@@ -3708,8 +4100,8 @@ fi
 APACHE_CERT_VALUE=""
 APACHE_KEY_VALUE=""
 if [[ "$CERT_MANAGER_VALUE" == "installer" && "$WEB_SERVER_VALUE" == "apache" ]]; then
-    APACHE_CERT_VALUE="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
-    APACHE_KEY_VALUE="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
+    APACHE_CERT_VALUE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/fullchain.pem"
+    APACHE_KEY_VALUE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/privkey.pem"
 fi
 
 # =============================================================================
@@ -3743,14 +4135,109 @@ note "Автозапуск служб после установки: $([[ "$AUTO
 # =============================================================================
 note ""
 MIGRATE=0
-if [[ -d "$ROOT_DIR" || -d /etc/hysteria ]]; then
+if [[ -d "$ROOT_DIR" || -d "$HY2_ETC" ]]; then
     note "ВНИМАНИЕ: обнаружена предыдущая установка."
     note "$(migration_plan)"
     note "MIGRATE: старые UUID, пользователи, подписки и совместимые настройки сохраняются."
     note "CLEAN: новые UUID, новая users.json с main; старые .keys/users.json/подписки НЕ используются (останутся только в бэкапе)."
-    read -rp "Режим — MIGRATE [m] / CLEAN [C]: " mig
-    if [[ "$mig" == "m" || "$mig" == "M" ]]; then MIGRATE=1; fi
+    while true; do
+        read -rp "Режим — MIGRATE [m] / CLEAN [C]: " mig
+        case "${mig:-m}" in
+            m|M|"") MIGRATE=1; break ;;
+            c|C) MIGRATE=0; break ;;
+            *) note "Введите m (MIGRATE, значение по умолчанию) или c (CLEAN)." ;;
+        esac
+    done
 fi
+
+# ── Финальный набор и порты ──────────────────────────────────────────────────
+# Preserve a custom ACME webroot/subscription port from the old settings on
+# MIGRATE; a reinstall must not silently move the live ACME challenge path or
+# the subscription port. CLEAN/fresh installs keep the defaults or the values
+# entered above.
+if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
+    _old_subs_port=$(settings_get subs_port 2>/dev/null || true)
+    [[ -n "$_old_subs_port" ]] && SUBS_PORT="$_old_subs_port"
+    _old_acme_root=$(settings_get acme_webroot 2>/dev/null || true)
+    [[ -n "$_old_acme_root" ]] && ACME_WEBROOT="$_old_acme_root"
+fi
+# Add mode from the transport prompt is only a proposal until MIGRATE/CLEAN is
+# known. Here it becomes the final set: MIGRATE ORs the selected transports
+# into the live set and keeps the live ports of transports that already exist;
+# CLEAN replaces the set and asks for an explicit removal confirmation.
+FINAL_TCP=0; FINAL_XHTTP=0; FINAL_HY2=0
+FINAL_TCP_PORT=0; FINAL_XHTTP_PORT=0; FINAL_HY2_PORT=0
+if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
+    FINAL_TCP=$(( EXISTING_TCP | SEL_TCP ))
+    FINAL_XHTTP=$(( EXISTING_XHTTP | SEL_XHTTP ))
+    FINAL_HY2=$(( EXISTING_HY2 | SEL_HY2 ))
+    # Existing transport not selected: keep its live port. Existing selected:
+    # the prompt already defaulted to the live port, so the current value is
+    # correct (an explicitly different value is an operator change). New
+    # selected: use the prompted/default port.
+    FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
+    # Existing transport not selected: keep its live port. Existing selected:
+    # the prompt already defaulted to the live port, so the current value is
+    # correct (an explicitly different value is an operator change). New
+    # selected: use the prompted/default port.
+    if [[ "$FINAL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$SEL_TCP" == 0 ]]; then FINAL_TCP_PORT="$OLD_TCP_PORT"; fi
+    if [[ "$FINAL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$SEL_XHTTP" == 0 ]]; then FINAL_XHTTP_PORT="$OLD_XHTTP_PORT"; fi
+    if [[ "$FINAL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$SEL_HY2" == 0 ]]; then FINAL_HY2_PORT="$OLD_HY2_PORT"; fi
+else
+    FINAL_TCP="$SEL_TCP"; FINAL_XHTTP="$SEL_XHTTP"; FINAL_HY2="$SEL_HY2"
+    FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
+    # CLEAN: a transport that existed was prompted with its live port as the
+    # default; a clean install must use the new default unless the operator
+    # explicitly entered a different value.
+    if [[ "$EXISTING_ANY" == 1 ]]; then
+        if [[ "$SEL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$TCP_PORT" == "$OLD_TCP_PORT" && "$DEF_TCP_PORT" != "$OLD_TCP_PORT" ]]; then FINAL_TCP_PORT="$DEF_TCP_PORT"; fi
+        if [[ "$SEL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$XHTTP_PORT" == "$OLD_XHTTP_PORT" && "$DEF_XHTTP_PORT" != "$OLD_XHTTP_PORT" ]]; then FINAL_XHTTP_PORT="$DEF_XHTTP_PORT"; fi
+        if [[ "$SEL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$HY2_PORT" == "$OLD_HY2_PORT" && "$DEF_HY2_PORT" != "$OLD_HY2_PORT" ]]; then FINAL_HY2_PORT="$DEF_HY2_PORT"; fi
+    fi
+fi
+# A final set must be non-empty; the parser guarantees this for the selection,
+# and MIGRATE/OR of a non-empty existing set is non-empty.
+(( FINAL_TCP == 1 || FINAL_XHTTP == 1 || FINAL_HY2 == 1 )) \
+    || die "Пустой итоговый набор транспортов — установка не менялась."
+compute_port_plan "$FINAL_TCP" "$FINAL_XHTTP" "$FINAL_HY2" \
+    "$FINAL_TCP_PORT" "$FINAL_XHTTP_PORT" "$FINAL_HY2_PORT" \
+    || die "${CORE_ERR:-Ошибка в финальных портах.}"
+FINAL_TCP_PORT="$PLAN_TCP_PORT"; FINAL_XHTTP_PORT="$PLAN_XHTTP_PORT"; FINAL_HY2_PORT="$PLAN_HY2_PORT"
+# The final ports must not collide with the portal/subscription listeners,
+# including transports that were already installed and not re-prompted.
+if [[ "$MEDIA_ENABLED" == 1 ]]; then
+    for p in "$FINAL_TCP_PORT" "$FINAL_XHTTP_PORT"; do
+        [[ "$p" == 0 ]] && continue
+        if [[ "$p" == "${MEDIA_HTTP_PORT:-8080}" || "$p" == "${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}}" ]]; then
+            die "Финальный порт $p конфликтует с Media Portal/SUBS ($MEDIA_HTTP_PORT/${SUBS_PORT:-${SUBS_PORT_DEFAULT:-9443}})."
+        fi
+    done
+fi
+REMOVALS=$(services_to_disable "$FINAL_TCP" "$FINAL_XHTTP" "$FINAL_HY2")
+if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 && -n "$REMOVALS" ]]; then
+    die "Внутренняя ошибка: MIGRATE не сохраняет существующие транспорты: $REMOVALS"
+fi
+if [[ -n "$REMOVALS" ]]; then
+    note ""
+    note "Будет ОТКЛЮЧЕНО (в итоговом наборе этих транспортов нет):"
+    for svc in $REMOVALS; do note "  - $svc"; done
+    read -rp "Подтвердить отключение и продолжить? [y/N]: " ans_replace
+    [[ "$ans_replace" == y || "$ans_replace" == Y ]] \
+        || die "Отменено: ни конфигурация, ни службы не изменены."
+fi
+SEL_TCP="$FINAL_TCP"; SEL_XHTTP="$FINAL_XHTTP"; SEL_HY2="$FINAL_HY2"
+TCP_PORT="$FINAL_TCP_PORT"; XHTTP_PORT="$FINAL_XHTTP_PORT"; HY2_PORT="$FINAL_HY2_PORT"
+SEL_DESC=""
+[[ "$SEL_TCP" == 1 ]] && SEL_DESC="VLESS TCP"
+[[ "$SEL_XHTTP" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }VLESS XHTTP"
+[[ "$SEL_HY2" == 1 ]] && SEL_DESC="${SEL_DESC:+$SEL_DESC + }Hysteria2"
+note ""
+note "===== Финальный набор (после MIGRATE/CLEAN) ====="
+note "Транспорты      : $SEL_DESC"
+note "TCP              : $TCP_PORT"
+note "XHTTP            : $XHTTP_PORT"
+note "Hysteria2 UDP    : $HY2_PORT"
+[[ -n "$REMOVALS" ]] && note "Отключаемые службы: $REMOVALS"
 # Резервная копия обязательна ДЛЯ ОБОИХ режимов и создаётся до любых изменений.
 backup_existing || die "Не удалось создать обязательную резервную копию."
 ROLLBACK_DIR=$(cat "$BACKUP_ROOT/.last" 2>/dev/null || true)
@@ -3812,8 +4299,10 @@ apt-get update -qq || die "apt-get update завершился ошибкой."
 # existing-webroot mode with no subscriptions vhost we never touch nginx or
 # Apache: no install, no start, no sites-enabled changes.
 NGINX_REQUIRED=0
+# Own Nginx is installed only when the installer will create the ACME vhost.
+# managed-nginx already has Nginx; existing-webroot must never install or
+# reconfigure a foreign web server, even when a subscription domain is given.
 [[ "$ACME_MODE" == "own-nginx" ]] && NGINX_REQUIRED=1
-[[ -n "$SUBS_DOMAIN" ]] && NGINX_REQUIRED=1
 apt-get install -y -qq qrencode curl jq wget openssl python3 iproute2 certbot ca-certificates \
     || die "Не удалось установить базовые зависимости."
 if [[ "$NGINX_REQUIRED" == 1 ]]; then
@@ -3822,18 +4311,44 @@ fi
 
 # ACME webroot: чужые конфигурации не трогаем (в existing-webroot режим не создания каталога).
 mkdir -p "$SUBS_WEBROOT"
-if [[ "$ACME_MODE" == "own-nginx" ]]; then
-    mkdir -p "$ACME_WEBROOT"
-    gen_acme_vhost "$DOMAIN" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$DOMAIN}" "${MEDIA_ENABLED:-0}" \
-        > /etc/nginx/sites-available/xray-acme \
-        || die "${CORE_ERR:-Не удалось сформировать ACME vhost.}"
-    ln -sfn /etc/nginx/sites-available/xray-acme /etc/nginx/sites-enabled/xray-acme
-    nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация nginx для ACME."
-    systemctl enable nginx >/dev/null 2>&1 || true
-    systemctl restart nginx || die "Не удалось запустить nginx для ACME."
-else
-    note "Используется существующий webroot; конфигурации веб-сервера не изменяем."
-fi
+ACME_AVAIL="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+ACME_ENABLED="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+case "$ACME_MODE" in
+    own-nginx)
+        mkdir -p "$ACME_WEBROOT" "$ACME_AVAIL" "$ACME_ENABLED"
+        gen_acme_vhost "$DOMAIN" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$DOMAIN}" "${MEDIA_ENABLED:-0}" \
+            > "$ACME_AVAIL/xray-acme" \
+            || die "${CORE_ERR:-Не удалось сформировать ACME vhost.}"
+        ln -sfn "$ACME_AVAIL/xray-acme" "$ACME_ENABLED/xray-acme"
+        nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация nginx для ACME."
+        systemctl enable nginx >/dev/null 2>&1 || true
+        systemctl restart nginx || die "Не удалось запустить nginx для ACME."
+        ;;
+    managed-nginx)
+        # The installer owns Nginx/ACME. Reuse the existing Nginx and webroot;
+        # never create a second vhost. Refresh the single managed file only if
+        # it no longer matches the installed domain/webroot.
+        mkdir -p "$ACME_WEBROOT" "$ACME_AVAIL" "$ACME_ENABLED"
+        if [[ ! -f "$ACME_AVAIL/xray-acme" || ! -L "$ACME_ENABLED/xray-acme" ]] \
+           || ! grep -Fq "server_name $DOMAIN" "$ACME_AVAIL/xray-acme" 2>/dev/null \
+           || ! grep -Fq "root $ACME_WEBROOT;" "$ACME_AVAIL/xray-acme" 2>/dev/null; then
+            gen_acme_vhost "$DOMAIN" "$ACME_WEBROOT" "${SUBS_DOMAIN:-$DOMAIN}" "${MEDIA_ENABLED:-0}" \
+                > "$ACME_AVAIL/xray-acme" \
+                || die "${CORE_ERR:-Не удалось обновить управляемый ACME vhost.}"
+            ln -sfn "$ACME_AVAIL/xray-acme" "$ACME_ENABLED/xray-acme"
+        fi
+        nginx -t >/dev/null 2>&1 || die "Некорректная конфигурация nginx для ACME."
+        systemctl is-active --quiet nginx || systemctl start nginx \
+            || die "Не удалось запустить управляемый nginx."
+        note "Управляемый Nginx и ACME webroot $ACME_WEBROOT переиспользованы; дублирующий vhost не создаётся."
+        ;;
+    existing-webroot)
+        note "Используется существующий webroot; конфигурации веб-сервера не изменяем."
+        ;;
+    *)
+        die "Неизвестный режим ACME: $ACME_MODE"
+        ;;
+esac
 
 # Настоящий сертификат домена. Никаких self-signed fallback и unsafe registration.
 note "Запрос сертификата Let's Encrypt для $DOMAIN ..."
@@ -3841,8 +4356,8 @@ if ! certbot_certonly_run "$DOMAIN" "$LE_EMAIL" "$ACME_WEBROOT" > "$CERT_LOG" 2>
     tail -n 12 "$CERT_LOG" >&2 || true
     die "Не удалось получить сертификат Let's Encrypt. Установка прекращена (без self-signed и insecure)."
 fi
-CERT_FILE="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
-KEY_FILE="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
+CERT_FILE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/fullchain.pem"
+KEY_FILE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/privkey.pem"
 [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || die "Сертификат не создан."
 # P1-7: legacy lineages keep authenticator=standalone and would conflict with
 # the nginx we just started. Switch them to the ACME webroot before the
@@ -3868,7 +4383,7 @@ if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
     fi
     have_cmd xray || die "xray не найден после установки."
     # Official Xray unit runs as xray:xray — verify the real unit file exists.
-    grep -q '^User=xray' /etc/systemd/system/xray.service 2>/dev/null \
+    grep -q '^User=xray' "$SYSTEMD_SYSTEM/xray.service" 2>/dev/null \
         || note "ВНИМАНИЕ: unit xray.service не содержит User=xray; проверьте установку Xray."
     # REALITY + XHTTP is documented as supported; validate THIS kernel version.
     if [[ "$SECURITY" == "reality" ]]; then
@@ -3893,12 +4408,12 @@ if [[ "$SEL_HY2" == 1 ]]; then
     esac
     hy2_base="https://github.com/apernet/hysteria/releases/download/${HY2_VERSION}"
     HASH_FILE=$(mktemp); TMP_FILES+=("$HASH_FILE")
-    curl -4 -fsSL -o /usr/local/bin/hysteria "${hy2_base}/hysteria-linux-${hy2_arch}" || die "Скачивание Hysteria2 не удалось."
+    curl -4 -fsSL -o "$HY2_BIN" "${hy2_base}/hysteria-linux-${hy2_arch}" || die "Скачивание Hysteria2 не удалось."
     curl -4 -fsSL -o "$HASH_FILE" "${hy2_base}/hashes.txt" || die "Не удалось скачать hashes.txt."
     hy2_expected=$(awk -v n="hysteria-linux-${hy2_arch}" '$2 ~ ("/" n "$") || $2 == n {print $1; exit}' "$HASH_FILE")
-    hy2_actual=$(sha256sum /usr/local/bin/hysteria | awk '{print $1}')
+    hy2_actual=$(sha256sum "$HY2_BIN" | awk '{print $1}')
     [[ -n "$hy2_expected" && "$hy2_expected" == "$hy2_actual" ]] || die "SHA256 Hysteria2 не совпал: expected=$hy2_expected actual=$hy2_actual"
-    chmod 755 /usr/local/bin/hysteria
+    chmod 755 "$HY2_BIN"
     note "Hysteria2 $HY2_VERSION: SHA256 совпадает."
 fi
 
@@ -3924,10 +4439,24 @@ else
     [[ -n "$SHORT_ID" && -n "$MAIN_UUID" ]] || die "Не удалось прочитать UUID."
     PRIVATE_KEY="${PRIVATE_KEY:-none}"; PUBLIC_KEY="${PUBLIC_KEY:-none}"
 fi
-MASK_PATH="/$(openssl rand -hex 12)"
-MASK_LOCAL_PORT=8444
-SHORT_IDS_JSON=$(printf '["%s","%s","%s"]' "$SHORT_ID" "$(openssl rand -hex 8)" "$(openssl rand -hex 8)")
-HY2_OBFS="${HY2_OBFS:-no}"; HY2_OBFS_PASSWORD=$(openssl rand -hex 16)
+# Preserve REALITY fallback and Hysteria2 obfs on MIGRATE; generate new
+# values only for a fresh/CLEAN install or when the old values are absent.
+MASK_PATH=""; MASK_LOCAL_PORT=0; SHORT_IDS_JSON="[]"
+HY2_OBFS=""; HY2_OBFS_PASSWORD=""
+if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
+    _old_mask=$(settings_get mask_path 2>/dev/null || true); [[ -n "$_old_mask" ]] && MASK_PATH="$_old_mask"
+    _old_mask_port=$(settings_get mask_local_port 2>/dev/null || true); [[ -n "$_old_mask_port" ]] && MASK_LOCAL_PORT="$_old_mask_port"
+    _old_sids=$(settings_get shortids 2>/dev/null || true); [[ -n "$_old_sids" && "$_old_sids" != "[]" ]] && SHORT_IDS_JSON="$_old_sids"
+    _old_obfs=$(settings_get hy2_obfs 2>/dev/null || true); [[ -n "$_old_obfs" ]] && HY2_OBFS="$_old_obfs"
+    _old_obfs_pass=$(settings_get hy2_obfs_password 2>/dev/null || true); [[ -n "$_old_obfs_pass" ]] && HY2_OBFS_PASSWORD="$_old_obfs_pass"
+fi
+[[ -n "$MASK_PATH" ]] || MASK_PATH="/$(openssl rand -hex 12)"
+[[ "$MASK_LOCAL_PORT" =~ ^[0-9]+$ ]] || MASK_LOCAL_PORT=8444
+[[ -n "$SHORT_IDS_JSON" && "$SHORT_IDS_JSON" != "[]" ]] || \
+    SHORT_IDS_JSON=$(printf '["%s","%s","%s"]' "$SHORT_ID" "$(openssl rand -hex 8)" "$(openssl rand -hex 8)")
+[[ -n "$HY2_OBFS" ]] || HY2_OBFS="no"
+[[ -n "$HY2_OBFS_PASSWORD" ]] || HY2_OBFS_PASSWORD=$(openssl rand -hex 16)
+FP=$(settings_get fp 2>/dev/null || true); FP="${FP:-chrome}"
 
 users_init || die "Не удалось создать users.json."
 if [[ -z "$(users_get_uuid main)" ]]; then
@@ -3940,6 +4469,8 @@ settings_set sel_tcp "$SEL_TCP"
 settings_set sel_xhttp "$SEL_XHTTP"
 settings_set sel_hy2 "$SEL_HY2"
 settings_set security "$SECURITY"
+settings_set security_tcp "$SECURITY_TCP"
+settings_set security_xhttp "$SECURITY_XHTTP"
 settings_set domain "$DOMAIN"
 settings_set acme_webroot "$ACME_WEBROOT"
 settings_set acme_mode "$ACME_MODE"
@@ -3958,7 +4489,7 @@ settings_set subs_port "$SUBS_PORT"
 settings_set cert_file "$CERT_FILE"
 settings_set key_file "$KEY_FILE"
 settings_set xray_tls_domain "$DOMAIN"
-settings_set fp chrome
+settings_set fp "$FP"
 settings_set shortid "$SHORT_ID"
 settings_set reality_private "$PRIVATE_KEY"
 settings_set reality_public "$PUBLIC_KEY"
@@ -4055,17 +4586,17 @@ write_core_lib "$ROOT_DIR/lib.sh" || die "Не удалось установит
 chmod 755 "$ROOT_DIR/lib.sh"
 
 if [[ "$SEL_HY2" == 1 ]]; then
-    mkdir -p /etc/hysteria
-    cp "$TLS_DIR/fullchain.pem" /etc/hysteria/cert.pem
-    cp "$TLS_DIR/privkey.pem" /etc/hysteria/key.pem
-    chmod 600 /etc/hysteria/cert.pem /etc/hysteria/key.pem
-    cat > /etc/systemd/system/hysteria-server.service <<'HY2UNIT'
+    mkdir -p "$HY2_ETC"
+    cp "$TLS_DIR/fullchain.pem" "$HY2_ETC/cert.pem"
+    cp "$TLS_DIR/privkey.pem" "$HY2_ETC/key.pem"
+    chmod 600 "$HY2_ETC/cert.pem" "$HY2_ETC/key.pem"
+    cat > "$SYSTEMD_SYSTEM/hysteria-server.service" <<HY2UNIT
 [Unit]
 Description=Hysteria2 Server (QUIC)
 After=network.target
 [Service]
-ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml
-WorkingDirectory=/etc/hysteria
+ExecStart=$HY2_BIN server -c $HY2_ETC/config.yaml
+WorkingDirectory=$HY2_ETC
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -4126,7 +4657,7 @@ media_restart_xray() {
 
 restart_hy2() {
     [[ "$SEL_HY2" == 1 ]] || return 0
-    [[ -x /usr/local/bin/hysteria ]] || return 0
+    [[ -x "$HY2_BIN" ]] || return 0
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl restart hysteria-server || die "Не удалось перезапустить hysteria-server."
 }

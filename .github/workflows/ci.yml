@@ -129,7 +129,7 @@ jobs:
           export TMPDIR=/tmp
           export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
           bash tests/tls-subs-test.sh 2>&1 | tee tls-subs.log
-          line=$(grep -E '^TLS/SUBS PASS=*** FAIL=0 DEFERRED=0' tls-subs.log | tail -1)
+          line=$(grep -E '^TLS/SUBS PASS=[0-9]+ FAIL=0 DEFERRED=0 DURATION=[0-9]+s$' tls-subs.log | tail -1)
           if [[ -z "$line" ]]; then
             echo "Unexpected TLS/subs final line:"
             tail -80 tls-subs.log

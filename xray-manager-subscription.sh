@@ -1251,7 +1251,7 @@ detect_acme_mode() {
     [[ "$webroot" == / ]] || webroot="${webroot%/}"
     [[ "$media_dir" == / ]] || media_dir="${media_dir%/}"
     [[ "$subs_webroot" == / ]] || subs_webroot="${subs_webroot%/}"
-    ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0; ACME_SUBS_MANAGED=0
+    ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0
     ACME_DETECT_REASON=""
     if _detect_acme_managed "$domain" "$webroot" "$media_dir" "$subs_webroot" "$subs_port" \
        && have nginx \
@@ -1261,9 +1261,6 @@ detect_acme_mode() {
         [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
             "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-media-portal 2>/dev/null)" ]] \
             && ACME_MEDIA_MANAGED=1
-        [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
-            "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-subscriptions 2>/dev/null)" ]] \
-            && ACME_SUBS_MANAGED=1
         ACME_DETECT_REASON="управляемый Nginx/ACME найден по settings + содержимому vhost + symlink"
         return 0
     fi
@@ -3847,7 +3844,7 @@ note "Выбрано: $SEL_DESC"
 # Detect the existing web server before asking about the portal, so a
 # managed portal is preserved even when the operator answers "no" (removal is
 # an explicit admin action, never an installer side effect).
-ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0; ACME_SUBS_MANAGED=0
+ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0
 ACME_DETECT_REASON=""
 if [[ "$EXISTING_ANY" == 1 ]]; then
     detect_acme_mode

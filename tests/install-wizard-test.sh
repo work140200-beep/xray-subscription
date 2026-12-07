@@ -84,6 +84,7 @@ check_acme_state_reset_and_default() {
         unset ACME_WEBROOT
         export XRAY_ETC="$d" SETTINGS_FILE="$d/no-settings" \
                NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enab"
+        # shellcheck source=xray-core.sh
         source "$CORE"
         have() { [[ "$1" == nginx ]]; }
         systemctl() { return 3; }
@@ -92,6 +93,7 @@ check_acme_state_reset_and_default() {
         ACME_WEBROOT="/srv/external-acme"
         ACME_MODE="managed-nginx"; ACME_MEDIA_MANAGED=1; ACME_DETECT_REASON="stale"
         reset_acme_state
+        [[ "$ACME_MEDIA_MANAGED" == "0" ]] || exit 1
         [[ "$ACME_WEBROOT" == /var/www/xray-acme ]] || exit 1
         [[ "$ACME_MODE" == "" ]] || exit 1
         [[ "$ACME_DETECT_REASON" == "" ]] || exit 1
@@ -109,11 +111,13 @@ check_acme_state_reset_and_default() {
         export ACME_WEBROOT="$custom"
         export XRAY_ETC="$d" SETTINGS_FILE="$d/no-settings" \
                NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enab"
+        # shellcheck source=xray-core.sh
         source "$CORE"
         [[ "$ACME_WEBROOT_DEFAULT" == "$custom" ]] || exit 1
         ACME_WEBROOT="/srv/external-acme"
         ACME_MODE="managed-nginx"; ACME_MEDIA_MANAGED=1; ACME_DETECT_REASON="stale"
         reset_acme_state
+        [[ "$ACME_MEDIA_MANAGED" == "0" ]] || exit 1
         [[ "$ACME_WEBROOT" == "$custom" ]] || exit 1
     )
     assert_eq "$?" "0" "user ACME webroot override survives wizard reset"

@@ -2144,10 +2144,10 @@ verify_served_cert_matches() {
     served=$( (printf '\n' | openssl s_client -connect "127.0.0.1:$port" -servername "$domain" 2>/dev/null) \
               | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || served=""
     installed=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null) || installed=""
-        # MSYS/openssl can hand back CRLF line endings; fingerprints are compared exactly.
-        served=${served//$'\r'/}
-        installed=${installed//$'\r'/}
-        [[ -n "$served" && -n "$installed" && "$served" == "$installed" ]] || {
+    # MSYS/openssl can hand back CRLF line endings; fingerprints are compared exactly.
+    served=${served//$'\r'/}
+    installed=${installed//$'\r'/}
+    [[ -n "$served" && -n "$installed" && "$served" == "$installed" ]] || {
         core_err "Сертификат на HTTPS-порту $port не совпадает с установленным $cert."
         return 1
     }

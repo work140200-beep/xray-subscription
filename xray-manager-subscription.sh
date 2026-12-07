@@ -4617,6 +4617,7 @@ set -u
 source /usr/local/etc/xray/lib.sh
 
 ROOT_DIR="/usr/local/etc/xray"; BIN_DIR="/usr/local/bin"
+HY2_BIN="${HY2_BIN:-/usr/local/bin/hysteria}"
 SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="/var/www/xray-subscriptions"
 SUBS_DOMAIN_FILE="$ROOT_DIR/subscription-domain"; SUBS_SCHEME_FILE="$ROOT_DIR/subscription-scheme"
 load_settings_from_file

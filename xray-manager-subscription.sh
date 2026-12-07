@@ -5539,9 +5539,9 @@ MENU_EOF
 chmod 755 "$BIN_DIR/xray-menu"
 
 # ═══ Автопродление: один deploy-hook, штатный timer если есть ════════════════
-mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-gen_deploy_hook > /etc/letsencrypt/renewal-hooks/deploy/xray-deploy.sh
-chmod 755 /etc/letsencrypt/renewal-hooks/deploy/xray-deploy.sh
+mkdir -p "$LE_RENEWAL_HOOKS"
+gen_deploy_hook > "$LE_RENEWAL_HOOKS/xray-deploy.sh"
+chmod 755 "$LE_RENEWAL_HOOKS/xray-deploy.sh"
 SYSTEM_TIMER_OK=0
 if systemctl list-unit-files certbot.timer >/dev/null 2>&1; then
     # A listed unit is NOT proof that the timer is enabled or running.
@@ -5561,14 +5561,14 @@ fi
 if [[ "$SYSTEM_TIMER_OK" == 1 ]]; then
     :
 else
-    cat > /etc/systemd/system/xray-certbot-renew.service <<'SERVICE_EOF'
+    cat > "$SYSTEMD_SYSTEM/xray-certbot-renew.service" <<'SERVICE_EOF'
 [Unit]
 Description=Renew certificates for xray-subscription
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/certbot renew --quiet
 SERVICE_EOF
-    cat > /etc/systemd/system/xray-certbot-renew.timer <<'TIMER_EOF'
+    cat > "$SYSTEMD_SYSTEM/xray-certbot-renew.timer" <<'TIMER_EOF'
 [Unit]
 Description=Weekly certificate renewal (single timer)
 [Timer]
@@ -5593,8 +5593,8 @@ fi
 
 # BBR (не обязательно, но сохраняем фичу)
 if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]]; then
-    grep -q '^net.core.default_qdisc=fq' /etc/sysctl.conf 2>/dev/null || echo 'net.core.default_qdisc=fq' >> /etc/sysctl.conf
-    grep -q '^net.ipv4.tcp_congestion_control=bbr' /etc/sysctl.conf 2>/dev/null || echo 'net.ipv4.tcp_congestion_control=bbr' >> /etc/sysctl.conf
+    grep -q '^net.core.default_qdisc=fq' "$SYSCTL_CONF" 2>/dev/null || echo 'net.core.default_qdisc=fq' >> "$SYSCTL_CONF"
+    grep -q '^net.ipv4.tcp_congestion_control=bbr' "$SYSCTL_CONF" 2>/dev/null || echo 'net.ipv4.tcp_congestion_control=bbr' >> "$SYSCTL_CONF"
     sysctl -p >/dev/null 2>&1 || true
 fi
 
@@ -5605,10 +5605,11 @@ note ""
 note "===== Проверка конфигураций ====="
 jq empty "$CONFIG_FILE" || die "config.json невалиден."
 if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then
-    xray run -test -config "$CONFIG_FILE" >/tmp/xray-final-test.$$.log 2>&1 || {
-        cat /tmp/xray-final-test.$$.log >&2; rm -f /tmp/xray-final-test.$$.log
+    local xray_test_log="${TMPDIR:-/tmp}/xray-final-test.$$.log"
+    xray run -test -config "$CONFIG_FILE" > "$xray_test_log" 2>&1 || {
+        cat "$xray_test_log" >&2; rm -f "$xray_test_log"
         die "Xray отклонил сгенерированную конфигурацию."; }
-    rm -f /tmp/xray-final-test.$$.log
+    rm -f "$xray_test_log"
     note "xray run -test: OK"
     # Mandatory: the official unit runs as User=xray. Verify real readability
     # of config and TLS material as that user (stubbed in isolated tests).
@@ -5636,7 +5637,7 @@ else
     die "Обязательная проверка обновления сертификата не прошла: $RENEW_CMD"
 fi
 if [[ "$RENEW_CMD" != *"--run-deploy-hooks"* ]]; then
-    safe_deploy_hook_test "/etc/letsencrypt/renewal-hooks/deploy/xray-deploy.sh" "$DOMAIN" \
+    safe_deploy_hook_test "$LE_RENEWAL_HOOKS/xray-deploy.sh" "$DOMAIN" \
         || die "Безопасный тест deploy-hook на тестовом lineage не прошёл."
     note "deploy-hook проверен на временном lineage (certbot без --run-deploy-hooks)."
 fi

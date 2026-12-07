@@ -7,6 +7,10 @@ set -uo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 INSTALLER="$REPO/xray-manager-subscription.sh"
 CORE="$REPO/xray-core.sh"
+# Load core helpers used by fixtures (write_media_portal_files/gen_media_vhost).
+# No top-level dispatcher here; suite helpers below override same-named helpers.
+# shellcheck source=xray-core.sh
+source "$CORE"
 JQ=${JQ:-jq}
 PASS=0; FAIL=0; FAILED=()
 ok() { PASS=$((PASS + 1)); printf 'ok %d - %s\n' "$PASS" "$1"; }
@@ -36,6 +40,17 @@ fi
 for c in jq openssl curl python3 awk sed grep cmp tar; do
     command -v "$c" >/dev/null 2>&1 || { printf 'FATAL: required command not found: %s\n' "$c" >&2; exit 1; }
 done
+if [[ $EUID -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 || { printf 'FATAL: sudo is required to run the wizard as root.\n' >&2; exit 1; }
+fi
+# CI creates these via the "Create xray user/group" step. The isolated suite
+# must never create real accounts: its groupadd/useradd stubs fail hard.
+if ! getent group xray >/dev/null 2>&1 || ! id -u xray >/dev/null 2>&1; then
+    printf 'FATAL: wizard suite requires a pre-created xray group and user.\n' >&2
+    printf 'FATAL: CI must run the "Create xray user/group" step before this suite.\n' >&2
+    exit 1
+fi
+ok "xray user/group precondition"
 [[ -x "$INSTALLER" ]] || chmod +x "$INSTALLER"
 python3 - "$INSTALLER" "$CORE" <<'PY' || { printf 'FATAL: embedded core out of sync with xray-core.sh\n' >&2; exit 1; }
 import sys
@@ -47,15 +62,55 @@ end = s.index("\nXRAY_CORE_EOF", start)
 sys.exit(0 if s[start:end].replace('\r\n','\n').rstrip('\n') == cur.replace('\r\n','\n').rstrip('\n') else 1)
 PY
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/xw-wizard.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+WORK_ROOT="${TMPDIR:-/tmp}"
+WORK=$(mktemp -d "$WORK_ROOT/xw-wizard.XXXXXX")
+cleanup_work() {
+    local rc=$?
+    trap - EXIT
+    if ! rm -rf "$WORK"; then
+        printf 'FATAL: cannot remove WORK %s\n' "$WORK" >&2
+        exit 1
+    fi
+    return "$rc"
+}
+trap cleanup_work EXIT
 TRUNC="$WORK/installer-under-test.sh"
-awk '/^# ═══ Управляющая команда xrayctl/{exit} {print}' "$INSTALLER" > "$TRUNC"
+awk 'index($0, "case \"${1:-}\" in") == 1 { exit } { print }' "$INSTALLER" > "$TRUNC"
 RUNNER="$WORK/runner.sh"
 cat > "$RUNNER" <<'RUNNER_EOF'
 #!/usr/bin/env bash
 set -u
+xw_abort() { printf 'RUNNER: %s\n' "$*" >&2; exit 1; }
+xw_require_in() { # value root label
+    local v="$1" root="$2" label="$3"
+    [[ -n "$v" ]] || xw_abort "$label is empty"
+    [[ "$v" == "$root" || "$v" == "$root"/* ]] || xw_abort "$label outside $root: $v"
+}
+[[ $EUID -eq 0 ]] || xw_abort "EUID=$EUID, expected 0"
+[[ -n "${BASE:-}" && -d "$BASE" ]] || xw_abort "BASE is missing: ${BASE:-}"
+[[ -n "${WORK:-}" && -d "$WORK" ]] || xw_abort "WORK is missing: ${WORK:-}"
+xw_require_in "${HOME:-}" "$BASE/home" "HOME"
+xw_require_in "${TMPDIR:-}" "$WORK/tmp" "TMPDIR"
+xw_require_in "${XW_TRUNC:-}" "$WORK" "XW_TRUNC"
+[[ "${XW_TRUNC:-}" == "$WORK/installer-under-test.sh" ]] || xw_abort "unexpected XW_TRUNC: ${XW_TRUNC:-}"
+[[ -f "$XW_TRUNC" && -r "$XW_TRUNC" ]] || xw_abort "XW_TRUNC is not readable: ${XW_TRUNC:-}"
+for v in XRAY_ETC BIN_DIR XRAY_BIN_DIR HY2_ETC HY2_BIN SYSTEMD_SYSTEM LE_LIVE \
+         LE_RENEWAL_DIR LE_RENEWAL_HOOKS NGINX_SITES_AVAILABLE NGINX_SITES_ENABLED \
+         NGINX_SUBS_SITE SUBS_WEBROOT SUBS_DOMAIN_FILE SUBS_SCHEME_FILE \
+         MEDIA_PORTAL_DIR TLS_DIR BACKUP_ROOT SYSCTL_CONF SYSCTL_D SETTINGS_FILE \
+         CONFIG_FILE USERS_FILE HY2_CONFIG_FILE TEST_STUB_BIN XW_TEST_LOG \
+         XW_TEST_STATE CERT_LOG RENEW_LOG KEYS_FILE CERT_FILE KEY_FILE \
+         SUBS_CERT_FILE SUBS_KEY_FILE ACME_WEBROOT; do
+    xw_require_in "${!v-}" "$BASE" "$v"
+done
+[[ "${PATH%%:*}" == "$TEST_STUB_BIN" ]] || xw_abort "stub bin is not first in PATH: $PATH"
+for c in apt-get curl groupadd useradd systemctl nginx certbot xray hysteria sysctl; do
+    resolved=$(command -v "$c" 2>/dev/null || true)
+    [[ "$resolved" == "$TEST_STUB_BIN/$c" ]] || xw_abort "$c resolved to [$resolved], expected stub"
+done
 source "$XW_TRUNC"
+declare -F run_install_wizard >/dev/null \
+    || xw_abort "run_install_wizard was not defined by $XW_TRUNC"
 public_ipv4() { printf '%s\n' "${XW_PUBLIC_IP:-203.0.113.10}"; }
 dns_a() { printf '%s\n' "${XW_A_RECORDS:-203.0.113.10}"; }
 dns_aaaa() { printf '%s\n' "${XW_AAAA_RECORDS:-}"; }
@@ -141,17 +196,61 @@ STUB
 #!/usr/bin/env bash
 case "${1:-}" in version) printf '%s\n' "hysteria ${XW_HY2_VERSION:-app/v2.14.0}" ;; *) exit 0 ;; esac
 STUB
+    cat > "$stubbin/sysctl" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -n) printf '%s\n' bbr ;;
+  *) exit 0 ;;
+esac
+STUB
+    cat > "$stubbin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >> "$XW_TEST_LOG"
+exit 0
+STUB
+    cat > "$stubbin/groupadd" <<'STUB'
+#!/usr/bin/env bash
+printf 'groupadd attempted in isolated test: %s\n' "$*" >&2
+exit 1
+STUB
+    cat > "$stubbin/useradd" <<'STUB'
+#!/usr/bin/env bash
+printf 'useradd attempted in isolated test: %s\n' "$*" >&2
+exit 1
+STUB
     cat > "$stubbin/curl" <<'STUB'
 #!/usr/bin/env bash
-url=""; args=("$@")
+url=""; out=""; args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
-  case "${args[i]}" in http://*|https://*) url="${args[i]}" ;; esac
+  case "${args[i]}" in
+    http://*|https://*) url="${args[i]}" ;;
+    -o) out="${args[i+1]}" ;;
+  esac
 done
 if [[ "$url" == *"/.well-known/acme-challenge/"* ]]; then
     [[ "${XW_CHALLENGE_OK:-1}" == 1 ]] || exit 22
     printf '%s\n' "${url##*/}"; exit 0
 fi
-exec /usr/bin/curl "$@"
+if [[ "$url" == *"/hysteria-linux-"* ]]; then
+    [[ -n "$out" ]] || exit 2
+    printf 'fake-hysteria\n' > "$out"
+    chmod 755 "$out"
+    exit 0
+fi
+if [[ "$url" == */hashes.txt ]]; then
+    [[ -n "$out" ]] || exit 2
+    h=$(printf 'fake-hysteria\n' | sha256sum | cut -d' ' -f1)
+    printf '%s  hysteria-linux-amd64\n%s  hysteria-linux-arm64\n%s  hysteria-linux-arm\n' \
+        "$h" "$h" "$h" > "$out"
+    exit 0
+fi
+if [[ "$url" == "http://127.0.0.1:${MEDIA_HTTP_PORT:-8080}/" ]]; then
+    printf '<html>Home Media Center</html>\n'
+    exit 0
+fi
+printf 'curl stub: unexpected URL %s\n' "$url" >&2
+printf 'curl-unexpected %s\n' "$*" >> "$XW_TEST_LOG"
+exit 22
 STUB
     chmod +x "$stubbin"/*
 }
@@ -167,27 +266,40 @@ make_cert() {
 setup_fixture() {
     local mode="${1:-fresh}"
     BASE="$WORK/$mode-base"; export BASE
-    export XRAY_ETC="$BASE/etc/xray" BIN_DIR="$BASE/bin" HY2_ETC="$BASE/etc/hysteria"
+    export XRAY_ETC="$BASE/etc/xray" BIN_DIR="$BASE/bin" XRAY_BIN_DIR="$BASE/bin"
+    export HY2_ETC="$BASE/etc/hysteria" HY2_BIN="$BASE/bin/hysteria"
     export SYSTEMD_SYSTEM="$BASE/systemd/system" LE_LIVE="$BASE/etc/letsencrypt/live"
+    export LE_RENEWAL_DIR="$BASE/etc/letsencrypt/renewal"
+    export LE_RENEWAL_HOOKS="$BASE/etc/letsencrypt/renewal-hooks/deploy"
     export ACME_WEBROOT="$BASE/acme"
     export NGINX_SITES_AVAILABLE="$BASE/etc/nginx/sites-available"
     export NGINX_SITES_ENABLED="$BASE/etc/nginx/sites-enabled"
+    export NGINX_SUBS_SITE="$NGINX_SITES_AVAILABLE/xray-subscriptions"
     export SUBS_WEBROOT="$BASE/var/www/xray-subscriptions"
+    export SUBS_DOMAIN_FILE="$XRAY_ETC/subscription-domain"
+    export SUBS_SCHEME_FILE="$XRAY_ETC/subscription-scheme"
     export MEDIA_PORTAL_DIR="$BASE/var/www/xray-media-portal" TLS_DIR="$XRAY_ETC/tls"
     export MEDIA_HTTP_PORT=8080 SUBS_PORT=9443 SUBS_PORT_DEFAULT=9443
     export BACKUP_ROOT="$BASE/backups" CERT_LOG="$BASE/logs/certbot.log" RENEW_LOG="$BASE/logs/renew.log"
     export SYSCTL_CONF="$BASE/etc/sysctl.conf" SYSCTL_D="$BASE/etc/sysctl.d"
     export SETTINGS_FILE="$XRAY_ETC/.settings" CONFIG_FILE="$XRAY_ETC/config.json"
+    export USERS_FILE="$XRAY_ETC/users.json" XRAY_SETTINGS="$SETTINGS_FILE"
     export HY2_CONFIG_FILE="$HY2_ETC/config.yaml"
+    export HOME="$BASE/home" TMPDIR="$WORK/tmp"
     export TEST_STUB_BIN="$BASE/stubbin" TEST_LOG="$BASE/test.log" TEST_STATE="$BASE/state"
     export XW_TEST_LOG="$TEST_LOG" XW_TEST_STATE="$TEST_STATE"
     export XW_PUBLIC_IP=203.0.113.10 XW_A_RECORDS=203.0.113.10 XW_AAAA_RECORDS=
     export XW_CHALLENGE_OK=1 XW_CERTBOT_MODE=ok XW_NGINX_T_OK=1 XW_XRAY_TEST_OK=1 XW_FAIL_RESTART=0
     export XW_PORT_80=0 XW_PORT_443=0 XW_PORT_8443=0 XW_PORT_8080=0 XW_PORT_9443=0
     export XW_UUID=11111111-1111-1111-1111-111111111111
-    rm -rf "$BASE"; mkdir -p "$XRAY_ETC" "$BIN_DIR" "$HY2_ETC" "$SYSTEMD_SYSTEM" \
-        "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" "$LE_LIVE" "$SUBS_WEBROOT" \
-        "$MEDIA_PORTAL_DIR" "$BASE/logs" "$BASE/stubbin" "$BASE/state" "$TLS_DIR"
+    if ! rm -rf "$BASE"; then
+        printf 'FATAL: cannot remove previous fixture %s (ownership not restored?)\n' "$BASE" >&2
+        exit 1
+    fi
+    mkdir -p "$XRAY_ETC" "$BIN_DIR" "$HY2_ETC" "$SYSTEMD_SYSTEM" \
+        "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" "$LE_LIVE" "$LE_RENEWAL_DIR" \
+        "$LE_RENEWAL_HOOKS" "$SUBS_WEBROOT" "$MEDIA_PORTAL_DIR" "$BACKUP_ROOT" \
+        "$SYSCTL_D" "$HOME" "$TMPDIR" "$BASE/logs" "$BASE/stubbin" "$BASE/state" "$TLS_DIR"
     make_stubs "$TEST_STUB_BIN"
     export PATH="$TEST_STUB_BIN:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH"
     export JQ_BIN="$JQ"
@@ -306,8 +418,74 @@ start_media_server() {
 stop_media_server() { [[ -n "${MEDIA_SERVER_PID:-}" ]] && kill "$MEDIA_SERVER_PID" 2>/dev/null || true; MEDIA_SERVER_PID=; }
 
 run_wizard() {
-    local input="$1" log="$2"
-    ( cd "$BASE" && bash "$RUNNER" < "$input" ) > "$log" 2>&1
+    local input="$1" log="$2" rc
+    local caller_uid caller_gid
+    local -a wizard_env=()
+    local line name
+    caller_uid=$(id -u) || { printf 'FATAL: cannot determine caller UID\n' >&2; return 1; }
+    caller_gid=$(id -g) || { printf 'FATAL: cannot determine caller GID\n' >&2; return 1; }
+    if [[ ! -d "$WORK" || "$WORK" != "$WORK_ROOT"/xw-wizard.* ]]; then
+        printf 'FATAL: WORK is not the mktemp scratch: %s\n' "$WORK" >&2
+        return 1
+    fi
+    if [[ "$TRUNC" != "$WORK/installer-under-test.sh" || ! -f "$TRUNC" ]]; then
+        printf 'FATAL: TRUNC does not point to the extracted installer: %s\n' "$TRUNC" >&2
+        return 1
+    fi
+    # Pass every exported test variable explicitly: sudo resets the environment
+    # and PATH/HOME/TMPDIR must stay inside the isolated fixture.
+    while IFS= read -r line; do
+        name=${line#declare -x }
+        name=${name%%=*}
+        case "$name" in
+            PATH|HOME|TMPDIR|PWD|OLDPWD|SHLVL|_|BASH_FUNC_*) continue ;;
+        esac
+        wizard_env+=("$name=$(printenv "$name")")
+    done < <(export -p)
+    wizard_env+=("PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR")
+    wizard_env+=("WORK=$WORK" "XW_TRUNC=$TRUNC")
+
+    if [[ $EUID -eq 0 ]]; then
+        ( cd "$BASE" && env "${wizard_env[@]}" bash "$RUNNER" < "$input" ) > "$log" 2>&1
+    else
+        ( cd "$BASE" && sudo env "${wizard_env[@]}" bash "$RUNNER" < "$input" ) > "$log" 2>&1
+    fi
+    rc=$?
+    # Restore the caller's ownership of the whole scratch tree. The wizard runs
+    # as root and creates 0600 files; the parent suite must be able to read
+    # them, remove the previous $BASE and finally remove $WORK.
+    if [[ ! -d "$WORK" || "$WORK" != "$WORK_ROOT"/xw-wizard.* ]]; then
+        printf 'FATAL: refusing chown: WORK is not the mktemp scratch: %s\n' "$WORK" >&2
+        return 1
+    fi
+    local chown_ok=1
+    if [[ $caller_uid -ne 0 ]]; then
+        if ! sudo chown -R "$caller_uid:$caller_gid" "$WORK"; then
+            printf 'FATAL: sudo chown -R %s:%s %s failed\n' "$caller_uid" "$caller_gid" "$WORK" >&2
+            chown_ok=0
+            rc=1
+        fi
+    fi
+    if [[ $chown_ok -eq 1 ]]; then
+        for f in "$SETTINGS_FILE" "$CONFIG_FILE" "$USERS_FILE"; do
+            if [[ -e "$f" && ! -r "$f" ]]; then
+                printf 'FATAL: parent process cannot read %s after ownership restore\n' "$f" >&2
+                rc=1
+            fi
+        done
+        if ! touch "$WORK/.xw-owner-check"; then
+            printf 'FATAL: parent process cannot write to restored WORK %s\n' "$WORK" >&2
+            rc=1
+        else
+            rm -f "$WORK/.xw-owner-check"
+        fi
+    fi
+    if [[ $rc -ne 0 ]]; then
+        printf '\n--- wizard failure log: %s ---\n' "$log" >&2
+        cat "$log" >&2
+        printf '\n--- end wizard failure log ---\n' >&2
+    fi
+    return "$rc"
 }
 
 scenario_a() {

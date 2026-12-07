@@ -260,6 +260,7 @@ slice_config() {
         -keyout "$key" -out "$cert" >/dev/null 2>&1
     CONFIG_FILE="$d/config.json"
     CERT_FILE="$cert"; KEY_FILE="$key"; DOMAIN="vpn.example.com"; SECURITY="tls"
+    SECURITY_TCP=tls SECURITY_XHTTP=tls
     REALITY_PRIVATE="priv-placeholder"; REALITY_PUBLIC="pub-placeholder"
     SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]'; MASK_PATH="/mask"; MASK_LOCAL_PORT=8444
     FP="chrome"
@@ -312,7 +313,8 @@ slice_xray() {
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=vpn.example.com" \
         -keyout "$key" -out "$cert" >/dev/null 2>&1
     CONFIG_FILE="$d/config.json"; CERT_FILE="$cert"; KEY_FILE="$key"
-    DOMAIN="vpn.example.com"; SECURITY="tls"; REALITY_PRIVATE="priv-placeholder"
+    DOMAIN="vpn.example.com"; SECURITY="tls"; SECURITY_TCP=tls SECURITY_XHTTP=tls
+    REALITY_PRIVATE="priv-placeholder"
     REALITY_PUBLIC="pub-placeholder"; SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]'
     MASK_PATH="/mask"; MASK_LOCAL_PORT=8444; FP="chrome"
     local desc tcp xh hy log
@@ -638,8 +640,8 @@ slice_embed() {
     local embedded
     embedded=$(awk '/^# --- BEGIN EMBEDDED CORE ---$/{flag=1;next}/^XRAY_CORE_EOF$/{if(flag){exit}}flag' "$installer")
     # The heredoc body starts right after write_core_lib's cat line and ends at XRAY_CORE_EOF.
-    embedded=$(sed -n '/^    cat > "\$1" <<.XRAY_CORE_EOF.$/,/^XRAY_CORE_EOF$/p' "$installer" | sed '1d;$d')
-    if [[ "$embedded" == "$(cat "$CORE")" ]]; then
+    embedded=$(sed -n '/^    cat > "\$1" <<.XRAY_CORE_EOF.$/,/^XRAY_CORE_EOF$/p' "$installer" | sed '1d;$d' | tr -d '\r')
+    if [[ "$embedded" == "$(tr -d '\r' < "$CORE")" ]]; then
         ok "embedded core == xray-core.sh"
     else
         bad "embedded core == xray-core.sh" "differs — re-splice installer"
@@ -2723,7 +2725,7 @@ slice_media_portal() {
         assert_true "media: routing intact $label" \
             "$(jq -e 'any(.routing.rules[]?; .comment == "default-rule")' "$cfg" >/dev/null 2>&1; echo $?)"
     done
-    MEDIA_ENABLED=1 SECURITY=reality PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 \
+    MEDIA_ENABLED=1 SECURITY=reality SECURITY_TCP=reality SECURITY_XHTTP=reality PLAN_TCP_PORT=443 PLAN_XHTTP_PORT=8443 \
         DOMAIN=vpn.example.com REALITY_PRIVATE=priv SHORT_IDS_JSON='["aaaaaaaaaaaaaaaa"]' \
         gen_xray_config 1 0 0
     assert_eq "media: no fallback for REALITY" "0" \

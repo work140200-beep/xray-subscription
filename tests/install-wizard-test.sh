@@ -1,0 +1,553 @@
+#!/usr/bin/env bash
+# Full integration tests for run_install_wizard() in xray-manager-subscription.sh.
+# Linux-only: the installer requires Ubuntu/Debian and /etc/os-release.
+# CI runs this on ubuntu-24.04. No scenario is skipped.
+set -uo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+INSTALLER="$REPO/xray-manager-subscription.sh"
+CORE="$REPO/xray-core.sh"
+JQ=${JQ:-jq}
+PASS=0; FAIL=0; FAILED=()
+ok() { PASS=$((PASS + 1)); printf 'ok %d - %s\n' "$PASS" "$1"; }
+bad() {
+    FAIL=$((FAIL + 1)); FAILED+=("$1")
+    printf 'not ok %d - %s\n' "$((PASS + FAIL))" "$1"
+    [[ $# -gt 1 ]] && printf '     %s\n' "$2"
+    return 0
+}
+assert_eq() { [[ "$1" == "$2" ]] && ok "$3" || bad "$3" "expected [$2], got [$1]"; }
+assert_ne() { [[ "$1" != "$2" ]] && ok "$3" || bad "$3" "values must differ, both [$1]"; }
+assert_contains() { grep -Fq -- "$2" "$1" && ok "$3" || bad "$3" "missing [$2] in $1"; }
+assert_file_eq() { cmp -s "$1" "$2" && ok "$3" || bad "$3" "$1 differs from $2"; }
+assert_file_contains() { grep -Fq -- "$2" "$1" && ok "$3" || bad "$3" "$1 missing [$2]"; }
+assert_json_eq() { "$JQ" -e "$2" "$1" >/dev/null 2>&1 && ok "$3" || bad "$3" "jq assertion failed: $2 on $1"; }
+inbound_count() { "$JQ" -r --arg t "$1" '[.inbounds[]? | select(.tag==$t)] | length' "$2" 2>/dev/null; }
+settings_get() { awk -F': ' -v k="$1" '$1==k {sub(/^[^:]*: /,""); print; exit}' "$2" 2>/dev/null; }
+assert_no_service_disable() {
+    if grep -qE 'disable --now (xray|hysteria-server)( |$)' "$TEST_LOG" 2>/dev/null; then
+        bad "$1" "found: $(grep -E 'disable --now (xray|hysteria-server)( |$)' "$TEST_LOG" | head -3)"
+    else ok "$1"; fi
+}
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+    printf 'FATAL: this suite is Linux-only (installer requires /etc/os-release and Linux tools).\n' >&2; exit 1
+fi
+for c in jq openssl curl python3 awk sed grep cmp tar; do
+    command -v "$c" >/dev/null 2>&1 || { printf 'FATAL: required command not found: %s\n' "$c" >&2; exit 1; }
+done
+[[ -x "$INSTALLER" ]] || chmod +x "$INSTALLER"
+python3 - "$INSTALLER" "$CORE" <<'PY' || { printf 'FATAL: embedded core out of sync with xray-core.sh\n' >&2; exit 1; }
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text(); cur = Path(sys.argv[2]).read_text()
+marker = "cat > \"$1\" <<'XRAY_CORE_EOF'"
+start = s.index(marker) + len(marker); start = s.index('\n', start) + 1
+end = s.index("\nXRAY_CORE_EOF", start)
+sys.exit(0 if s[start:end].replace('\r\n','\n').rstrip('\n') == cur.replace('\r\n','\n').rstrip('\n') else 1)
+PY
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/xw-wizard.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+TRUNC="$WORK/installer-under-test.sh"
+awk '/^# ═══ Управляющая команда xrayctl/{exit} {print}' "$INSTALLER" > "$TRUNC"
+RUNNER="$WORK/runner.sh"
+cat > "$RUNNER" <<'RUNNER_EOF'
+#!/usr/bin/env bash
+set -u
+source "$XW_TRUNC"
+public_ipv4() { printf '%s\n' "${XW_PUBLIC_IP:-203.0.113.10}"; }
+dns_a() { printf '%s\n' "${XW_A_RECORDS:-203.0.113.10}"; }
+dns_aaaa() { printf '%s\n' "${XW_AAAA_RECORDS:-}"; }
+verify_served_cert_after_issue() { printf 'stub TLS endpoint verification OK\n'; return 0; }
+verify_subs_url() { return 0; }
+port_in_use() {
+    local proto=$1 port=$2
+    case "$port" in
+        80)   [[ "${XW_PORT_80:-0}" == 1 ]] && return 0 || return 1 ;;
+        8443) [[ "${XW_PORT_8443:-0}" == 1 ]] && return 0 || return 1 ;;
+        8080) [[ "${XW_PORT_8080:-0}" == 1 ]] && return 0 || return 1 ;;
+        9443) [[ "${XW_PORT_9443:-0}" == 1 ]] && return 0 || return 1 ;;
+        443)  if [[ "$proto" == udp ]]; then return 1; fi
+              [[ "${XW_PORT_443:-0}" == 1 ]] && return 0 || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+run_install_wizard
+RUNNER_EOF
+chmod +x "$RUNNER"
+export XW_TRUNC="$TRUNC"
+
+make_stubs() {
+    local stubbin="$1"
+    mkdir -p "$stubbin"
+    cat > "$stubbin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$XW_TEST_LOG"
+cmd=$1; svc=${3:-$2}
+case "$cmd" in
+  is-active) [[ "$(cat "$XW_TEST_STATE/$svc" 2>/dev/null)" == active ]] && exit 0 || exit 3 ;;
+  enable) echo enabled > "$XW_TEST_STATE/$svc"; exit 0 ;;
+  disable) echo disabled > "$XW_TEST_STATE/$svc"; exit 0 ;;
+  start)   echo active > "$XW_TEST_STATE/$svc"; exit 0 ;;
+  restart) [[ "${XW_FAIL_RESTART:-0}" == 1 && "$svc" == xray ]] && exit 1
+           echo active > "$XW_TEST_STATE/$svc"; exit 0 ;;
+  reload)  exit 0 ;;
+  daemon-reload) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+    cat > "$stubbin/nginx" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-t" ]]; then
+    [[ "${XW_NGINX_T_OK:-1}" == 1 ]] && exit 0
+    echo "nginx: configuration file test failed (simulated)" >&2; exit 1
+fi
+exit 0
+STUB
+    cat > "$stubbin/certbot" <<'STUB'
+#!/usr/bin/env bash
+printf 'certbot %s\n' "$*" >> "$XW_TEST_LOG"
+domain=""; webroot=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d) domain=$2; shift 2 ;;
+    -w) webroot=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$domain" && -n "$webroot" ]] || { echo "certbot stub: missing -d/-w" >&2; exit 2; }
+if [[ "${XW_CERTBOT_MODE:-ok}" == fail ]]; then
+    echo "certbot simulated failure for $domain" >&2; exit 1
+fi
+mkdir -p "$LE_LIVE/$domain" "$webroot/.well-known/acme-challenge"
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$LE_LIVE/$domain/privkey.pem" \
+    -out "$LE_LIVE/$domain/fullchain.pem" -days 2 \
+    -subj "/CN=$domain" -addext "subjectAltName=DNS:$domain" >/dev/null 2>&1 || exit 1
+printf '%s\n' "$domain" > "$webroot/.well-known/acme-challenge/stub-token"
+exit 0
+STUB
+    cat > "$stubbin/xray" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  uuid) printf '%s\n' "${XW_UUID:-11111111-1111-1111-1111-111111111111}" ;;
+  version) printf '%s\n' "Xray ${XW_XRAY_VERSION:-v26.11.9}" ;;
+  run) [[ "${2:-}" == "-test" ]] && { [[ "${XW_XRAY_TEST_OK:-1}" == 1 ]] || exit 1; exit 0; } || exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+    cat > "$stubbin/hysteria" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in version) printf '%s\n' "hysteria ${XW_HY2_VERSION:-app/v2.14.0}" ;; *) exit 0 ;; esac
+STUB
+    cat > "$stubbin/curl" <<'STUB'
+#!/usr/bin/env bash
+url=""; args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case "${args[i]}" in http://*|https://*) url="${args[i]}" ;; esac
+done
+if [[ "$url" == *"/.well-known/acme-challenge/"* ]]; then
+    [[ "${XW_CHALLENGE_OK:-1}" == 1 ]] || exit 22
+    printf '%s\n' "${url##*/}"; exit 0
+fi
+exec /usr/bin/curl "$@"
+STUB
+    chmod +x "$stubbin"/*
+}
+
+make_cert() {
+    local domain=$1 cert=$2 key=$3
+    mkdir -p "$(dirname "$cert")" "$(dirname "$key")"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$key" -out "$cert" -days 30 \
+        -subj "/CN=$domain" -addext "subjectAltName=DNS:$domain" >/dev/null 2>&1
+}
+
+setup_fixture() {
+    local mode="${1:-fresh}"
+    BASE="$WORK/$mode-base"; export BASE
+    export XRAY_ETC="$BASE/etc/xray" BIN_DIR="$BASE/bin" HY2_ETC="$BASE/etc/hysteria"
+    export SYSTEMD_SYSTEM="$BASE/systemd/system" LE_LIVE="$BASE/etc/letsencrypt/live"
+    export ACME_WEBROOT="$BASE/acme"
+    export NGINX_SITES_AVAILABLE="$BASE/etc/nginx/sites-available"
+    export NGINX_SITES_ENABLED="$BASE/etc/nginx/sites-enabled"
+    export SUBS_WEBROOT="$BASE/var/www/xray-subscriptions"
+    export MEDIA_PORTAL_DIR="$BASE/var/www/xray-media-portal" TLS_DIR="$XRAY_ETC/tls"
+    export MEDIA_HTTP_PORT=8080 SUBS_PORT=9443 SUBS_PORT_DEFAULT=9443
+    export BACKUP_ROOT="$BASE/backups" CERT_LOG="$BASE/logs/certbot.log" RENEW_LOG="$BASE/logs/renew.log"
+    export SYSCTL_CONF="$BASE/etc/sysctl.conf" SYSCTL_D="$BASE/etc/sysctl.d"
+    export SETTINGS_FILE="$XRAY_ETC/.settings" CONFIG_FILE="$XRAY_ETC/config.json"
+    export HY2_CONFIG_FILE="$HY2_ETC/config.yaml"
+    export TEST_STUB_BIN="$BASE/stubbin" TEST_LOG="$BASE/test.log" TEST_STATE="$BASE/state"
+    export XW_TEST_LOG="$TEST_LOG" XW_TEST_STATE="$TEST_STATE"
+    export XW_PUBLIC_IP=203.0.113.10 XW_A_RECORDS=203.0.113.10 XW_AAAA_RECORDS=
+    export XW_CHALLENGE_OK=1 XW_CERTBOT_MODE=ok XW_NGINX_T_OK=1 XW_XRAY_TEST_OK=1 XW_FAIL_RESTART=0
+    export XW_PORT_80=0 XW_PORT_443=0 XW_PORT_8443=0 XW_PORT_8080=0 XW_PORT_9443=0
+    export XW_UUID=11111111-1111-1111-1111-111111111111
+    rm -rf "$BASE"; mkdir -p "$XRAY_ETC" "$BIN_DIR" "$HY2_ETC" "$SYSTEMD_SYSTEM" \
+        "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" "$LE_LIVE" "$SUBS_WEBROOT" \
+        "$MEDIA_PORTAL_DIR" "$BASE/logs" "$BASE/stubbin" "$BASE/state" "$TLS_DIR"
+    make_stubs "$TEST_STUB_BIN"
+    export PATH="$TEST_STUB_BIN:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH"
+    export JQ_BIN="$JQ"
+    export DOMAIN="test.example.com" SUBS_DOMAIN="subs.example.com"
+    export MAIN_UUID="$XW_UUID" OTHER_UUID="22222222-2222-2222-2222-222222222222"
+    export MAIN_EMAIL="main@example.com" OTHER_EMAIL="second@example.com"
+    export KEYS_FILE="$XRAY_ETC/.keys"
+    export CERT_FILE="$LE_LIVE/$DOMAIN/fullchain.pem" KEY_FILE="$LE_LIVE/$DOMAIN/privkey.pem"
+    export SUBS_CERT_FILE="$LE_LIVE/$SUBS_DOMAIN/fullchain.pem" SUBS_KEY_FILE="$LE_LIVE/$SUBS_DOMAIN/privkey.pem"
+    make_cert "$DOMAIN" "$CERT_FILE" "$KEY_FILE"
+    make_cert "$SUBS_DOMAIN" "$SUBS_CERT_FILE" "$SUBS_KEY_FILE"
+    cat > "$KEYS_FILE" <<EOF
+private_key=00000000000000000000000000000000
+public_key=11111111111111111111111111111111
+short_id=0123456789abcdef
+fingerprint=chrome
+EOF
+    cat > "$XRAY_ETC/users.json" <<EOF
+{"clients":[
+ {"email":"$MAIN_EMAIL","uuid":"$MAIN_UUID","status":"active"},
+ {"email":"$OTHER_EMAIL","uuid":"$OTHER_UUID","status":"active"}
+]}
+EOF
+    chmod 600 "$XRAY_ETC/users.json" "$KEYS_FILE"
+    : > "$TEST_LOG"
+}
+
+write_media_fixture() {
+    local public="${1:-1}"
+    write_media_portal_files "$MEDIA_PORTAL_DIR" >/dev/null 2>&1 || true
+    gen_media_vhost "$DOMAIN" "$CERT_FILE" "$KEY_FILE" "$public" \
+        > "$NGINX_SITES_AVAILABLE/xray-media-portal"
+    ln -sfn "$NGINX_SITES_AVAILABLE/xray-media-portal" "$NGINX_SITES_ENABLED/xray-media-portal"
+}
+
+write_acme_fixture() {
+    local media="${1:-1}" subs="${2:-1}"
+    cat > "$NGINX_SITES_AVAILABLE/xray-acme" <<EOF
+# managed by xray-subscription (xray-acme)
+server {
+    listen 80;
+    server_name $DOMAIN;
+    root $ACME_WEBROOT;
+    location ^~ /.well-known/acme-challenge/ { root $ACME_WEBROOT; }
+}
+EOF
+    ln -sfn "$NGINX_SITES_AVAILABLE/xray-acme" "$NGINX_SITES_ENABLED/xray-acme"
+    [[ "$media" == 1 ]] && write_media_fixture 1
+    if [[ "$subs" == 1 ]]; then
+        cat > "$NGINX_SITES_AVAILABLE/xray-subscriptions" <<EOF
+# managed by xray-subscription (xray-subscriptions)
+server {
+    listen $SUBS_PORT ssl;
+    server_name $SUBS_DOMAIN;
+    root $SUBS_WEBROOT;
+    location /sub/ { alias $SUBS_WEBROOT/; }
+}
+EOF
+        ln -sfn "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$NGINX_SITES_ENABLED/xray-subscriptions"
+    fi
+}
+
+write_settings() {
+    cat > "$SETTINGS_FILE" <<EOF
+domain: $DOMAIN
+security: ${SECURITY_GLOBAL:-reality}
+security_tcp: ${SECURITY_TCP:-reality}
+security_xhttp: ${SECURITY_XHTTP:-reality}
+sel_tcp: ${SEL_TCP:-0}
+sel_xhttp: ${SEL_XHTTP:-1}
+sel_hy2: ${SEL_HY2:-0}
+tcp_port: ${TCP_PORT:-0}
+xhttp_port: ${XHTTP_PORT:-8443}
+hy2_port: ${HY2_PORT:-0}
+acme_webroot: $ACME_WEBROOT
+acme_mode: managed-nginx
+acme_webserver: nginx
+cert_manager: installer
+email: admin@example.com
+subs_port: $SUBS_PORT
+media_portal: ${MEDIA_PORTAL_SETTING:-1}
+mask_path: /mask
+mask_local_port: 8444
+shortid: 0123456789abcdef
+reality_private: 00000000000000000000000000000000
+reality_public: 11111111111111111111111111111111
+shortids: ["0123456789abcdef","fedcba9876543210"]
+hy2_obfs: no
+hy2_obfs_password: stub-obfs-password
+hy2_cert: $CERT_FILE
+hy2_key: $KEY_FILE
+xray_version: v26.11.9
+hy2_version: app/v2.14.0
+EOF
+}
+
+write_managed_xhttp() {
+    cat > "$CONFIG_FILE" <<EOF
+{"inbounds":[
+ {"tag":"vless-xhttp","port":8443,"protocol":"vless",
+  "settings":{"clients":[{"id":"$MAIN_UUID","email":"$MAIN_EMAIL","flow":""}],"decryption":"none"},
+  "streamSettings":{"network":"xhttp","security":"reality",
+   "xhttpSettings":{"path":"/mask","host":"$DOMAIN","mode":"auto"},
+   "realitySettings":{"show":false,"target":"127.0.0.1:8444","serverNames":["$DOMAIN"],
+    "privateKey":"00000000000000000000000000000000","shortIds":["0123456789abcdef"],"spiderX":"/"}}},
+ "outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}]}
+EOF
+    chmod 640 "$CONFIG_FILE"
+}
+
+start_media_server() {
+    python3 -m http.server "$MEDIA_HTTP_PORT" --bind 127.0.0.1 --directory "$MEDIA_PORTAL_DIR" \
+        >/dev/null 2>&1 &
+    MEDIA_SERVER_PID=$!; sleep 0.3
+}
+stop_media_server() { [[ -n "${MEDIA_SERVER_PID:-}" ]] && kill "$MEDIA_SERVER_PID" 2>/dev/null || true; MEDIA_SERVER_PID=; }
+
+run_wizard() {
+    local input="$1" log="$2"
+    ( cd "$BASE" && bash "$RUNNER" < "$input" ) > "$log" 2>&1
+}
+
+scenario_a() {
+    setup_fixture fresh
+    rm -rf "$XRAY_ETC" "$HY2_ETC"
+    start_media_server
+    printf '%s' $'4\n\n1\ntest.example.com\nadmin@example.com\n\n443\n8443\n443\ny\ny\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/a.log"; local rc=$?
+    stop_media_server
+    assert_eq "$rc" "0" "A: wizard exits 0"
+    assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "1" "A: sel_tcp=1"
+    assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "A: sel_xhttp=1"
+    assert_eq "$(settings_get sel_hy2 "$SETTINGS_FILE")" "1" "A: sel_hy2=1"
+    assert_eq "$(settings_get security_tcp "$SETTINGS_FILE")" "tls" "A: TCP tls"
+    assert_eq "$(settings_get security_xhttp "$SETTINGS_FILE")" "tls" "A: XHTTP tls"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp")) | length == 1' "A: one TCP inbound"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "A: one XHTTP inbound"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].streamSettings.security == "tls"' "A: TCP tls in config"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "tls"' "A: XHTTP tls in config"
+    assert_eq "$(settings_get media_portal "$SETTINGS_FILE")" "1" "A: media portal enabled"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-acme" "$ACME_WEBROOT" "A: ACME vhost uses webroot"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-media-portal" "listen 127.0.0.1:8080" "A: media local listener"
+    assert_eq "$(find "$NGINX_SITES_ENABLED" -maxdepth 1 -name 'xray-acme' | wc -l)" "1" "A: one ACME symlink"
+    assert_file_exists "$KEYS_FILE" "A: .keys exists"
+}
+
+scenario_b() {
+    setup_fixture managed
+    export XW_PORT_80=1 XW_PORT_8443=1
+    mkdir -p "$ACME_WEBROOT" "$SUBS_WEBROOT"
+    printf 'old-acme\n' > "$ACME_WEBROOT/old-token"
+    printf 'sub-old\n' > "$SUBS_WEBROOT/old-sub"
+    cp "$XRAY_ETC/users.json" "$WORK/users.before"
+    cp "$KEYS_FILE" "$WORK/keys.before"
+    cp "$SUBS_WEBROOT/old-sub" "$WORK/subs.before"
+    cp "$ACME_WEBROOT/old-token" "$WORK/acme.before"
+    write_settings
+    write_acme_fixture 1 1
+    write_managed_xhttp
+    start_media_server
+    printf '%s' $'3\n\ntest.example.com\nadmin@example.com\nsubs.example.com\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/b.log"; local rc=$?
+    stop_media_server
+    assert_eq "$rc" "0" "B: wizard exits 0"
+    assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "0" "B: sel_tcp=0"
+    assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "B: sel_xhttp=1"
+    assert_eq "$(settings_get sel_hy2 "$SETTINGS_FILE")" "1" "B: sel_hy2=1"
+    assert_eq "$(settings_get security_xhttp "$SETTINGS_FILE")" "reality" "B: existing XHTTP stays REALITY"
+    assert_eq "$(settings_get subs_port "$SETTINGS_FILE")" "9443" "B: subs port preserved"
+    assert_eq "$(settings_get acme_webroot "$SETTINGS_FILE")" "$ACME_WEBROOT" "B: acme webroot preserved"
+    assert_eq "$(settings_get media_portal "$SETTINGS_FILE")" "1" "B: media portal preserved"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "B: one XHTTP inbound"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "reality"' "B: XHTTP stays REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].settings.clients | map(.id) | index("'$MAIN_UUID'") != null' "B: main UUID preserved in XHTTP"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].port == 8443' "B: XHTTP port preserved"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-media-portal" "listen 443 ssl" "B: media public HTTPS preserved"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-media-portal" "listen 127.0.0.1:8080" "B: media local listener preserved"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-subscriptions" "listen 9443 ssl" "B: subs vhost 9443 preserved"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-subscriptions" "/sub/" "B: subs /sub/ preserved"
+    assert_file_eq "$SUBS_WEBROOT/old-sub" "$WORK/subs.before" "B: subscription file preserved"
+    assert_file_eq "$ACME_WEBROOT/old-token" "$WORK/acme.before" "B: ACME webroot file preserved"
+    assert_file_eq "$XRAY_ETC/users.json" "$WORK/users.before" "B: users.json preserved"
+    assert_file_eq "$KEYS_FILE" "$WORK/keys.before" "B: .keys preserved"
+    assert_eq "$(find "$NGINX_SITES_AVAILABLE" -maxdepth 1 -name 'xray-acme' | wc -l)" "1" "B: one ACME site"
+    assert_eq "$(find "$NGINX_SITES_ENABLED" -maxdepth 1 -name 'xray-acme' | wc -l)" "1" "B: one ACME symlink"
+    assert_contains "$WORK/b.log" "Управляемый Nginx/ACME найден" "B: managed Nginx detected"
+}
+
+scenario_c() {
+    setup_fixture managed
+    export XW_PORT_80=1 XW_PORT_8443=1
+    rm -f "$NGINX_SITES_AVAILABLE/xray-media-portal" "$NGINX_SITES_ENABLED/xray-media-portal"
+    write_settings
+    write_acme_fixture 0 1
+    write_managed_xhttp
+    printf '%s' $'3\nn\ntest.example.com\nadmin@example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/c.log"; local rc=$?
+    assert_eq "$rc" "0" "C: wizard exits 0"
+    assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "0" "C: sel_tcp=0"
+    assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "C: sel_xhttp=1"
+    assert_eq "$(settings_get sel_hy2 "$SETTINGS_FILE")" "1" "C: sel_hy2=1"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "C: XHTTP still present"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "reality"' "C: XHTTP stays REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].port == 8443' "C: XHTTP port preserved"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].settings.clients | map(.id) | index("'$MAIN_UUID'") != null' "C: UUID preserved"
+    assert_no_service_disable "C: xray/hysteria not disabled"
+}
+
+scenario_d() {
+    setup_fixture managed
+    export XW_PORT_80=1 XW_PORT_8443=1
+    write_settings
+    write_acme_fixture 0 1
+    write_managed_xhttp
+    cp "$XRAY_ETC/users.json" "$WORK/users.before"
+    cp "$KEYS_FILE" "$WORK/keys.before"
+    printf '%s' $'1\nn\n2\ntest.example.com\nadmin@example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/d.log"; local rc=$?
+    assert_eq "$rc" "0" "D: wizard exits 0"
+    assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "1" "D: sel_tcp=1"
+    assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "D: sel_xhttp=1"
+    assert_eq "$(settings_get security_tcp "$SETTINGS_FILE")" "reality" "D: new TCP REALITY"
+    assert_eq "$(settings_get security_xhttp "$SETTINGS_FILE")" "reality" "D: existing XHTTP stays REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp")) | length == 1' "D: TCP inbound present"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "D: XHTTP inbound present"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].streamSettings.security == "reality"' "D: TCP REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "reality"' "D: XHTTP still REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].settings.clients | map(.id) | index("'$MAIN_UUID'") != null' "D: TCP has main UUID"
+    assert_file_eq "$WORK/users.before" "$XRAY_ETC/users.json" "D: users.json unchanged"
+    assert_file_eq "$WORK/keys.before" "$KEYS_FILE" "D: .keys unchanged"
+}
+
+scenario_e() {
+    setup_fixture managed
+    export XW_PORT_80=1 XW_PORT_8443=1
+    write_settings
+    write_acme_fixture 0 1
+    write_managed_xhttp
+    cp "$XRAY_ETC/users.json" "$WORK/users.before"
+    printf '%s' $'4\nn\n1\ntest.example.com\nadmin@example.com\n\n443\n8443\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/e.log"; local rc=$?
+    assert_eq "$rc" "0" "E: wizard exits 0"
+    assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "1" "E: sel_tcp=1"
+    assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "E: sel_xhttp=1"
+    assert_eq "$(settings_get sel_hy2 "$SETTINGS_FILE")" "1" "E: sel_hy2=1"
+    assert_eq "$(settings_get security_tcp "$SETTINGS_FILE")" "tls" "E: new TCP TLS"
+    assert_eq "$(settings_get security_xhttp "$SETTINGS_FILE")" "reality" "E: existing XHTTP stays REALITY"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp")) | length == 1' "E: TCP inbound present"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "E: XHTTP inbound present"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].streamSettings.security == "tls"' "E: TCP TLS"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "reality"' "E: XHTTP REALITY preserved"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].port == 8443' "E: XHTTP port preserved"
+    assert_file_eq "$WORK/users.before" "$XRAY_ETC/users.json" "E: users.json unchanged"
+    assert_no_service_disable "E: xray/hysteria not disabled"
+}
+
+scenario_f() {
+    setup_fixture foreign
+    export XW_PORT_80=1
+    mkdir -p "$ACME_WEBROOT" "$SUBS_WEBROOT"
+    cat > "$NGINX_SITES_AVAILABLE/xray-acme" <<EOF
+# foreign provider
+server { listen 80; server_name $DOMAIN; root /var/www/foreign; location / { return 200 "foreign"; } }
+EOF
+    ln -sfn "$NGINX_SITES_AVAILABLE/xray-acme" "$NGINX_SITES_ENABLED/xray-acme"
+    cat > "$NGINX_SITES_AVAILABLE/xray-media-portal" <<EOF
+# foreign media
+server { listen 8080; root /var/www/foreign-media; }
+EOF
+    ln -sfn "$NGINX_SITES_AVAILABLE/xray-media-portal" "$NGINX_SITES_ENABLED/xray-media-portal"
+    cat > "$NGINX_SITES_AVAILABLE/xray-subscriptions" <<EOF
+# foreign subs
+server { listen 9443 ssl; root /var/www/foreign-subs; }
+EOF
+    ln -sfn "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$NGINX_SITES_ENABLED/xray-subscriptions"
+    cp "$NGINX_SITES_AVAILABLE/xray-acme" "$WORK/foreign.acme"
+    cp "$NGINX_SITES_AVAILABLE/xray-media-portal" "$WORK/foreign.media"
+    cp "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$WORK/foreign.subs"
+    rm -f "$SETTINGS_FILE" "$CONFIG_FILE"
+    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\n\n443\ny\nn\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/f1.log"; local rc=$?
+    assert_ne "$rc" "0" "F1: foreign setup stops before changes"
+    if grep -q "Установка прекращена до изменений\|Смешанную схему" "$WORK/f1.log"; then
+        ok "F1: wizard stops on foreign port 80 with media enabled"
+    else bad "F1: wizard stops on foreign port 80 with media enabled" "see $WORK/f1.log"; fi
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-acme" "$WORK/foreign.acme" "F1: foreign ACME vhost untouched"
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-media-portal" "$WORK/foreign.media" "F1: foreign media vhost untouched"
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$WORK/foreign.subs" "F1: foreign subs vhost untouched"
+    export XW_CHALLENGE_OK=0
+    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\n\n443\ny\ny\n/var/www/foreign\nnginx\nexternal\n' > "$WORK/input.txt"
+    run_wizard "$WORK/input.txt" "$WORK/f2.log"; rc=$?
+    export XW_CHALLENGE_OK=1
+    assert_ne "$rc" "0" "F2: HTTP-01 failure stops before changes"
+    if grep -q "HTTP-01 недоступен\|HTTP-01" "$WORK/f2.log"; then
+        ok "F2: wizard refuses when existing-webroot HTTP-01 is unavailable"
+    else bad "F2: wizard refuses when existing-webroot HTTP-01 is unavailable" "see $WORK/f2.log"; fi
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-acme" "$WORK/foreign.acme" "F2: foreign ACME vhost untouched"
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-media-portal" "$WORK/foreign.media" "F2: foreign media vhost untouched"
+    assert_file_eq "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$WORK/foreign.subs" "F2: foreign subs vhost untouched"
+}
+
+g_case() {
+    local label="$1" input="$2" log="$3"
+    setup_fixture managed
+    export XW_PORT_80=1 XW_PORT_8443=1
+    mkdir -p "$ACME_WEBROOT" "$SUBS_WEBROOT"
+    write_settings
+    write_acme_fixture 1 1
+    write_managed_xhttp
+    snapshot_fixture
+    run_wizard "$input" "$log"; local rc=$?
+    assert_ne "$rc" "0" "$label: failure propagates"
+    assert_fixture_unchanged "$label: fixture restored after failure"
+}
+
+scenario_g() {
+    export XW_NGINX_T_OK=0 XW_CERTBOT_MODE=ok XW_FAIL_RESTART=0
+    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\nsubs.example.com\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    g_case "G1" "$WORK/input.txt" "$WORK/g1.log"
+    export XW_NGINX_T_OK=1 XW_CERTBOT_MODE=fail XW_FAIL_RESTART=0
+    g_case "G2" "$WORK/input.txt" "$WORK/g2.log"
+    export XW_NGINX_T_OK=1 XW_CERTBOT_MODE=ok XW_FAIL_RESTART=1
+    g_case "G3" "$WORK/input.txt" "$WORK/g3.log"
+    assert_contains "$WORK/g1.log" "Откат" "G1: rollback attempted"
+    assert_contains "$WORK/g2.log" "Откат" "G2: rollback attempted"
+    assert_contains "$WORK/g3.log" "Откат" "G3: rollback attempted"
+}
+
+assert_file_exists() { [[ -f "$1" ]] && ok "$2" || bad "$2" "missing file: $1"; }
+snapshot_fixture() {
+    SNAP_DIR="$WORK/snapshot-$$"; rm -rf "$SNAP_DIR"; mkdir -p "$SNAP_DIR"
+    for d in "$XRAY_ETC" "$HY2_ETC" "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" \
+             "$SUBS_WEBROOT" "$MEDIA_PORTAL_DIR" "$SYSTEMD_SYSTEM" "$TEST_STATE"; do
+        [[ -d "$d" ]] && cp -a "$d" "$SNAP_DIR/$(basename "$d")"
+    done
+    for f in "$SETTINGS_FILE" "$CONFIG_FILE" "$KEYS_FILE"; do
+        [[ -f "$f" ]] && cp -a "$f" "$SNAP_DIR/$(basename "$f")"
+    done
+}
+assert_fixture_unchanged() {
+    local label="$1" okflag=1 d
+    for d in "$XRAY_ETC" "$HY2_ETC" "$NGINX_SITES_AVAILABLE" "$NGINX_SITES_ENABLED" \
+             "$SUBS_WEBROOT" "$MEDIA_PORTAL_DIR" "$SYSTEMD_SYSTEM" "$TEST_STATE"; do
+        [[ -d "$d" ]] || continue
+        if ! diff -r "$SNAP_DIR/$(basename "$d")" "$d" >/dev/null 2>&1; then
+            bad "$label" "changed: $d"; okflag=0
+        fi
+    done
+    for f in "$SETTINGS_FILE" "$CONFIG_FILE" "$KEYS_FILE"; do
+        [[ -f "$f" ]] || continue
+        if ! cmp -s "$SNAP_DIR/$(basename "$f")" "$f"; then
+            bad "$label" "changed: $f"; okflag=0
+        fi
+    done
+    [[ $okflag -eq 1 ]] && ok "$label"
+}
+
+scenario_a; scenario_b; scenario_c; scenario_d; scenario_e; scenario_f; scenario_g
+printf '\nWIZARD TEST PASS=%d FAIL=%d DEFERRED=0\n' "$PASS" "$FAIL"
+if [[ $FAIL -ne 0 ]]; then
+    printf 'Failures:\n'; printf '  - %s\n' "${FAILED[@]}"; exit 1
+fi
+exit 0

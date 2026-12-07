@@ -157,7 +157,7 @@ printf 'CERTBOT_HOOK_LOG=%s\n' "$SCRATCH/ew-hook.log" >/dev/null
 # minimal fake hysteria binary so hy2restart passes its existence check
 printf '#!/bin/bash\nexit 0\n' > "$BIN/hysteria"; chmod +x "$BIN/hysteria"
 
-run_ctl() { PATH="$STUB_PATH:$PATH" bash "$BIN/xrayctl" "$@" 2>&1; }
+run_ctl() { PATH="$STUB_PATH:$PATH" HY2_BIN="$BIN/hysteria" bash "$BIN/xrayctl" "$@" 2>&1; }
 
 # ── xray-check runs for every transport combination without Bash errors ─────
 printf '\n=== xray-check transport combinations ===\n'
@@ -877,7 +877,7 @@ exit 0
 EOF
 chmod +x "$STUB_M/systemctl"
 run_ctl_media() {
-  PATH="$(shell_path "$STUB_M"):$STUB_PATH:$PATH" TMPDIR="$SCRATCH" \
+  PATH="$(shell_path "$STUB_M"):$STUB_PATH:$PATH" TMPDIR="$SCRATCH" HY2_BIN="$BIN/hysteria" \
   MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
   NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
   MEDIA_RESTART_ANS=n bash "$BIN/xrayctl" "$@" 2>&1
@@ -1014,11 +1014,15 @@ EOF
 cat > "$WEBSTUB/curl" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$SYSLOG"
-url=\$(printf '%s\\n' "\$@" | grep -o 'http://[^ ]*' | tail -1)
+url=\$(printf '%s\n' "\$@" | grep -oE 'https?://[^ ]*' | tail -1)
 case "\$url" in
   *acme-challenge*)
     rel=\${url##*/}
     cat "$WEBWR/.well-known/acme-challenge/\$rel" 2>/dev/null || exit 7
+    exit 0 ;;
+  */sub/*)
+    rel=\${url##*/}
+    cat "$WEBWR/\$rel" 2>/dev/null || exit 22
     exit 0 ;;
   *) exit 22 ;;
 esac
@@ -1030,10 +1034,10 @@ chmod +x "$WEBSTUB"/*
 : > "$SYSLOG"
 WEB_TEST_PATH="$(shell_path "$WEBSTUB"):$P02PATH:/usr/bin:/bin"
 run_ctl_web() {
-  PATH="$WEB_TEST_PATH" TMPDIR="$SCRATCH" \
+  PATH="$WEB_TEST_PATH" TMPDIR="$SCRATCH" HY2_BIN="$BIN/hysteria" \
   MEDIA_PORTAL_DIR="$MEDIA_DIR" MEDIA_HTTP_PORT=8080 \
   NGINX_SITES_AVAILABLE="$MEDIA_AVAIL" NGINX_SITES_ENABLED="$MEDIA_ENABLED_LINKS" \
-  LE_LIVE="$WEBLE" bash "$BIN/xrayctl" "$@" 2>&1
+  LE_LIVE="$WEBLE" SUBS_WEBROOT="$WEBWR" bash "$BIN/xrayctl" "$@" 2>&1
 }
 out=$(PATH="$WEB_TEST_PATH" command -v nginx 2>/dev/null || echo notfound)
 assert_eq "ctl guard: no nginx binary in web-root PATH" "notfound" "$out"
@@ -1082,7 +1086,7 @@ exit 0
 EOF
 chmod +x "$SD_STUB2"/*
 run_ctl_own() {
-  PATH="$(shell_path "$SD_STUB2"):$P02PATH:$PATH" TMPDIR="$SD_TMP2" \
+  PATH="$(shell_path "$SD_STUB2"):$P02PATH:$PATH" TMPDIR="$SD_TMP2" HY2_BIN="$BIN/hysteria" \
   ACME_WEBROOT="$SD_WEB2" LE_LIVE="$SD_LE2" \
   NGINX_SITES_AVAILABLE="$SD_AV2" NGINX_SITES_ENABLED="$SD_EN2" \
   bash "$BIN/xrayctl" "$@" 2>&1

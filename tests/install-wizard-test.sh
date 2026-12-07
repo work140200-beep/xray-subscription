@@ -74,6 +74,52 @@ cleanup_work() {
     return "$rc"
 }
 trap cleanup_work EXIT
+
+# A new wizard run must reset a stale webroot left by a previous run and use the
+# production default when the caller provided no override. All files stay in $WORK.
+check_acme_state_reset_and_default() {
+    local d="$WORK/acme-default-check"
+    rm -rf "$d"; mkdir -p "$d"
+    (
+        unset ACME_WEBROOT
+        export XRAY_ETC="$d" SETTINGS_FILE="$d/no-settings" \
+               NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enab"
+        source "$CORE"
+        have() { [[ "$1" == nginx ]]; }
+        systemctl() { return 3; }
+        port_in_use() { return 1; }
+        [[ "$ACME_WEBROOT_DEFAULT" == /var/www/xray-acme ]] || exit 1
+        ACME_WEBROOT="/srv/external-acme"
+        ACME_MODE="managed-nginx"; ACME_MEDIA_MANAGED=1; ACME_DETECT_REASON="stale"
+        reset_acme_state
+        [[ "$ACME_WEBROOT" == /var/www/xray-acme ]] || exit 1
+        [[ "$ACME_MODE" == "" ]] || exit 1
+        [[ "$ACME_DETECT_REASON" == "" ]] || exit 1
+        detect_acme_mode
+        [[ "$ACME_MODE" == own-nginx ]] || exit 1
+        [[ "$ACME_WEBROOT" == /var/www/xray-acme ]] || exit 1
+        gen_acme_vhost test.example.com "$ACME_WEBROOT" "" 0 > "$d/acme-vhost"
+        grep -Fq 'root /var/www/xray-acme;' "$d/acme-vhost" || exit 1
+    )
+    assert_eq "$?" "0" "wizard resets ACME state; own-nginx vhost uses production default"
+
+    # An explicit user override must survive the same reset.
+    local custom="$WORK/acme-override"
+    (
+        export ACME_WEBROOT="$custom"
+        export XRAY_ETC="$d" SETTINGS_FILE="$d/no-settings" \
+               NGINX_SITES_AVAILABLE="$d/avail" NGINX_SITES_ENABLED="$d/enab"
+        source "$CORE"
+        [[ "$ACME_WEBROOT_DEFAULT" == "$custom" ]] || exit 1
+        ACME_WEBROOT="/srv/external-acme"
+        ACME_MODE="managed-nginx"; ACME_MEDIA_MANAGED=1; ACME_DETECT_REASON="stale"
+        reset_acme_state
+        [[ "$ACME_WEBROOT" == "$custom" ]] || exit 1
+    )
+    assert_eq "$?" "0" "user ACME webroot override survives wizard reset"
+}
+check_acme_state_reset_and_default
+
 TRUNC="$WORK/installer-under-test.sh"
 awk 'index($0, "case \"${1:-}\" in") == 1 { exit } { print }' "$INSTALLER" > "$TRUNC"
 RUNNER="$WORK/runner.sh"
@@ -400,7 +446,7 @@ write_managed_xhttp() {
     cat > "$CONFIG_FILE" <<EOF
 {"inbounds":[
  {"tag":"vless-xhttp","port":8443,"protocol":"vless",
-  "settings":{"clients":[{"id":"$MAIN_UUID","email":"$MAIN_EMAIL","flow":""}],"decryption":"none"},
+  "settings":{"clients":[{"id":"$MAIN_UUID","email":"$MAIN_EMAIL","flow":""},{"id":"$OTHER_UUID","email":"$OTHER_EMAIL","flow":""}],"decryption":"none"},
   "streamSettings":{"network":"xhttp","security":"reality",
    "xhttpSettings":{"path":"/mask","host":"$DOMAIN","mode":"auto"},
    "realitySettings":{"show":false,"target":"127.0.0.1:8444","serverNames":["$DOMAIN"],
@@ -506,7 +552,8 @@ scenario_a() {
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].streamSettings.security == "tls"' "A: TCP tls in config"
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "tls"' "A: XHTTP tls in config"
     assert_eq "$(settings_get media_portal "$SETTINGS_FILE")" "1" "A: media portal enabled"
-    assert_file_contains "$NGINX_SITES_ENABLED/xray-acme" "$ACME_WEBROOT" "A: ACME vhost uses webroot"
+    assert_ne "$(settings_get acme_webroot "$SETTINGS_FILE")" "" "A: ACME webroot is not empty"
+    assert_file_contains "$NGINX_SITES_ENABLED/xray-acme" "root $ACME_WEBROOT;" "A: ACME vhost uses selected webroot"
     assert_file_contains "$NGINX_SITES_ENABLED/xray-media-portal" "listen 127.0.0.1:8080" "A: media local listener"
     assert_eq "$(find "$NGINX_SITES_ENABLED" -maxdepth 1 -name 'xray-acme' | wc -l)" "1" "A: one ACME symlink"
     assert_file_exists "$KEYS_FILE" "A: .keys exists"
@@ -526,7 +573,7 @@ scenario_b() {
     write_acme_fixture 1 1
     write_managed_xhttp
     start_media_server
-    printf '%s' $'3\n\ntest.example.com\nadmin@example.com\nsubs.example.com\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    printf '%s' $'2,3\n\ntest.example.com\nadmin@example.com\nsubs.example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/b.log"; local rc=$?
     stop_media_server
     assert_eq "$rc" "0" "B: wizard exits 0"
@@ -561,7 +608,7 @@ scenario_c() {
     write_settings
     write_acme_fixture 0 1
     write_managed_xhttp
-    printf '%s' $'3\nn\ntest.example.com\nadmin@example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    printf '%s' $'2,3\nn\ntest.example.com\nadmin@example.com\n\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/c.log"; local rc=$?
     assert_eq "$rc" "0" "C: wizard exits 0"
     assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "0" "C: sel_tcp=0"
@@ -582,7 +629,7 @@ scenario_d() {
     write_managed_xhttp
     cp "$XRAY_ETC/users.json" "$WORK/users.before"
     cp "$KEYS_FILE" "$WORK/keys.before"
-    printf '%s' $'1\nn\n2\ntest.example.com\nadmin@example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    printf '%s' $'1,2\nn\n2\ntest.example.com\nadmin@example.com\n\n443\n\ny\nm\ny\n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/d.log"; local rc=$?
     assert_eq "$rc" "0" "D: wizard exits 0"
     assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "1" "D: sel_tcp=1"
@@ -617,6 +664,7 @@ scenario_e() {
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp")) | length == 1' "E: XHTTP inbound present"
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-tcp"))[0].streamSettings.security == "tls"' "E: TCP TLS"
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].streamSettings.security == "reality"' "E: XHTTP REALITY preserved"
+    assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].settings.clients | map(.id) | index("'$OTHER_UUID'") != null' "E: second UUID preserved in XHTTP"
     assert_json_eq "$CONFIG_FILE" '.inbounds | map(select(.tag=="vless-xhttp"))[0].port == 8443' "E: XHTTP port preserved"
     assert_file_eq "$WORK/users.before" "$XRAY_ETC/users.json" "E: users.json unchanged"
     assert_no_service_disable "E: xray/hysteria not disabled"
@@ -628,24 +676,24 @@ scenario_f() {
     mkdir -p "$ACME_WEBROOT" "$SUBS_WEBROOT"
     cat > "$NGINX_SITES_AVAILABLE/xray-acme" <<EOF
 # foreign provider
-server { listen 80; server_name $DOMAIN; root /var/www/foreign; location / { return 200 "foreign"; } }
+server { listen 80; server_name $DOMAIN; root $BASE/foreign-webroot; location / { return 200 "foreign"; } }
 EOF
     ln -sfn "$NGINX_SITES_AVAILABLE/xray-acme" "$NGINX_SITES_ENABLED/xray-acme"
     cat > "$NGINX_SITES_AVAILABLE/xray-media-portal" <<EOF
 # foreign media
-server { listen 8080; root /var/www/foreign-media; }
+server { listen 8080; root $BASE/foreign-media; }
 EOF
     ln -sfn "$NGINX_SITES_AVAILABLE/xray-media-portal" "$NGINX_SITES_ENABLED/xray-media-portal"
     cat > "$NGINX_SITES_AVAILABLE/xray-subscriptions" <<EOF
 # foreign subs
-server { listen 9443 ssl; root /var/www/foreign-subs; }
+server { listen 9443 ssl; root $BASE/foreign-subs; }
 EOF
     ln -sfn "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$NGINX_SITES_ENABLED/xray-subscriptions"
     cp "$NGINX_SITES_AVAILABLE/xray-acme" "$WORK/foreign.acme"
     cp "$NGINX_SITES_AVAILABLE/xray-media-portal" "$WORK/foreign.media"
     cp "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$WORK/foreign.subs"
     rm -f "$SETTINGS_FILE" "$CONFIG_FILE"
-    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\n\n443\ny\nn\n' > "$WORK/input.txt"
+    printf '%s\n' '3' 'y' 'test.example.com' 'admin@example.com' '' '443' 'n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/f1.log"; local rc=$?
     assert_ne "$rc" "0" "F1: foreign setup stops before changes"
     if grep -q "Установка прекращена до изменений\|Смешанную схему" "$WORK/f1.log"; then
@@ -655,7 +703,10 @@ EOF
     assert_file_eq "$NGINX_SITES_AVAILABLE/xray-media-portal" "$WORK/foreign.media" "F1: foreign media vhost untouched"
     assert_file_eq "$NGINX_SITES_AVAILABLE/xray-subscriptions" "$WORK/foreign.subs" "F1: foreign subs vhost untouched"
     export XW_CHALLENGE_OK=0
-    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\n\n443\ny\ny\n/var/www/foreign\nnginx\nexternal\n' > "$WORK/input.txt"
+    FOREIGN_WEBROOT="$BASE/foreign-webroot"
+    mkdir -p "$FOREIGN_WEBROOT/.well-known/acme-challenge"
+    printf 'stub-token\n' > "$FOREIGN_WEBROOT/.well-known/acme-challenge/stub-token"
+    printf '%s\n' '3' 'y' 'test.example.com' 'admin@example.com' '' '443' 'y' "$FOREIGN_WEBROOT" > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/f2.log"; rc=$?
     export XW_CHALLENGE_OK=1
     assert_ne "$rc" "0" "F2: HTTP-01 failure stops before changes"
@@ -669,8 +720,12 @@ EOF
 
 g_case() {
     local label="$1" input="$2" log="$3"
+    local nginx_t_ok="$4" certbot_mode="$5" fail_restart="$6"
     setup_fixture managed
     export XW_PORT_80=1 XW_PORT_8443=1
+    export XW_NGINX_T_OK="$nginx_t_ok"
+    export XW_CERTBOT_MODE="$certbot_mode"
+    export XW_FAIL_RESTART="$fail_restart"
     mkdir -p "$ACME_WEBROOT" "$SUBS_WEBROOT"
     write_settings
     write_acme_fixture 1 1
@@ -682,15 +737,15 @@ g_case() {
 }
 
 scenario_g() {
-    export XW_NGINX_T_OK=0 XW_CERTBOT_MODE=ok XW_FAIL_RESTART=0
-    printf '%s' $'3\ny\ntest.example.com\nadmin@example.com\nsubs.example.com\n443\ny\nm\ny\n' > "$WORK/input.txt"
-    g_case "G1" "$WORK/input.txt" "$WORK/g1.log"
-    export XW_NGINX_T_OK=1 XW_CERTBOT_MODE=fail XW_FAIL_RESTART=0
-    g_case "G2" "$WORK/input.txt" "$WORK/g2.log"
-    export XW_NGINX_T_OK=1 XW_CERTBOT_MODE=ok XW_FAIL_RESTART=1
-    g_case "G3" "$WORK/input.txt" "$WORK/g3.log"
+    printf '%s' $'2,3\ny\ntest.example.com\nadmin@example.com\nsubs.example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
+    g_case "G1" "$WORK/input.txt" "$WORK/g1.log" 0 ok 0
+    g_case "G2" "$WORK/input.txt" "$WORK/g2.log" 1 fail 0
+    g_case "G3" "$WORK/input.txt" "$WORK/g3.log" 1 ok 1
+    assert_contains "$WORK/g1.log" "Некорректная конфигурация nginx для ACME" "G1: nginx -t failure reached"
     assert_contains "$WORK/g1.log" "Откат" "G1: rollback attempted"
+    assert_contains "$WORK/g2.log" "Не удалось получить сертификат Let's Encrypt" "G2: certbot failure reached"
     assert_contains "$WORK/g2.log" "Откат" "G2: rollback attempted"
+    assert_contains "$WORK/g3.log" "Не удалось запустить xray." "G3: service restart failure reached"
     assert_contains "$WORK/g3.log" "Откат" "G3: rollback attempted"
 }
 

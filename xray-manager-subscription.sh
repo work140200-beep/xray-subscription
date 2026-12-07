@@ -404,6 +404,17 @@ XRAY_CORE_VERSION="1.0.0"
 : "${MEDIA_PORTAL_DIR:=/var/www/xray-media-portal}"
 : "${MEDIA_HTTP_PORT:=8080}"
 : "${MASK_LOCAL_PORT:=8444}"
+: "${ACME_WEBROOT:=/var/www/xray-acme}"
+ACME_WEBROOT_DEFAULT="$ACME_WEBROOT"
+
+# Called at the start of every wizard run so a previous installation's webroot
+# cannot leak into a new one. The original override/default is kept separately.
+reset_acme_state() {
+    ACME_WEBROOT="${ACME_WEBROOT_DEFAULT:-/var/www/xray-acme}"
+    ACME_MODE=""
+    ACME_MEDIA_MANAGED=0
+    ACME_DETECT_REASON=""
+}
 
 BANNED_DOMAINS="github.com www.github.com google.com www.google.com cloudflare.com microsoft.com apple.com amazon.com news.ycombinator.com"
 
@@ -1251,7 +1262,7 @@ detect_acme_mode() {
     [[ "$webroot" == / ]] || webroot="${webroot%/}"
     [[ "$media_dir" == / ]] || media_dir="${media_dir%/}"
     [[ "$subs_webroot" == / ]] || subs_webroot="${subs_webroot%/}"
-    ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0
+    ACME_MODE=""; ACME_MEDIA_MANAGED=0
     ACME_DETECT_REASON=""
     if _detect_acme_managed "$domain" "$webroot" "$media_dir" "$subs_webroot" "$subs_port" \
        && have nginx \
@@ -1269,6 +1280,7 @@ detect_acme_mode() {
         ACME_DETECT_REASON="порт 80 занят веб-сервером, который не доказано принадлежит установщику"
     else
         ACME_MODE="own-nginx"
+        ACME_WEBROOT="${ACME_WEBROOT:-$ACME_WEBROOT_DEFAULT}"
         ACME_DETECT_REASON="порт 80 свободен и управляемых vhost не найдено"
     fi
     return 0
@@ -3844,8 +3856,7 @@ note "Выбрано: $SEL_DESC"
 # Detect the existing web server before asking about the portal, so a
 # managed portal is preserved even when the operator answers "no" (removal is
 # an explicit admin action, never an installer side effect).
-ACME_MODE=""; ACME_WEBROOT=""; ACME_MEDIA_MANAGED=0
-ACME_DETECT_REASON=""
+reset_acme_state
 if [[ "$EXISTING_ANY" == 1 ]]; then
     detect_acme_mode
     note "ACME-режим: $ACME_MODE — $ACME_DETECT_REASON"

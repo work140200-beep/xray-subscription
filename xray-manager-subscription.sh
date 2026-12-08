@@ -557,17 +557,25 @@ port_defaults() {
 compute_port_plan() {
     local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
     local tcp="${4:-443}" xhttp="${5:-8443}" hy2="${6:-443}"
-    local p
-    for p in "$tcp" "$xhttp" "$hy2"; do
-        [[ "$p" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$p'" || return 1
-        (( p >= 1 && p <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$p'" || return 1
-    done
     PLAN_TCP_PORT=0; PLAN_XHTTP_PORT=0; PLAN_HY2_PORT=0
-    if [[ "$st" == 1 ]]; then PLAN_TCP_PORT="$tcp"; fi
-    if [[ "$sx" == 1 ]]; then PLAN_XHTTP_PORT="$xhttp"; fi
-    if [[ "$sh" == 1 ]]; then PLAN_HY2_PORT="$hy2"; fi
-    if [[ "$st" == 1 && "$sx" == 1 && "$tcp" == "$xhttp" ]]; then
-        core_err "TCP-порты VLESS TCP и VLESS XHTTP должны различаться ($tcp)." || return 1
+    # 0 means "transport not selected": keep its port zero and do not validate it.
+    if [[ "$st" == 1 ]]; then
+        [[ "$tcp" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$tcp'" || return 1
+        (( tcp >= 1 && tcp <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$tcp'" || return 1
+        PLAN_TCP_PORT="$tcp"
+    fi
+    if [[ "$sx" == 1 ]]; then
+        [[ "$xhttp" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$xhttp'" || return 1
+        (( xhttp >= 1 && xhttp <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$xhttp'" || return 1
+        PLAN_XHTTP_PORT="$xhttp"
+    fi
+    if [[ "$sh" == 1 ]]; then
+        [[ "$hy2" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$hy2'" || return 1
+        (( hy2 >= 1 && hy2 <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$hy2'" || return 1
+        PLAN_HY2_PORT="$hy2"
+    fi
+    if [[ "$st" == 1 && "$sx" == 1 && "$PLAN_TCP_PORT" == "$PLAN_XHTTP_PORT" ]]; then
+        core_err "TCP-порты VLESS TCP и VLESS XHTTP должны различаться ($PLAN_TCP_PORT)." || return 1
     fi
     # TCP and UDP port numbers may coincide — different transport protocols.
     return 0
@@ -1249,6 +1257,56 @@ _detect_acme_managed() { # domain webroot media_dir subs_webroot subs_port
     return 0
 }
 
+# Strong evidence that port 80 is held by OUR nginx, not a foreign web server:
+# one of the installer's vhosts must be present with matching content, or a
+# conf.d snippet must carry the installer marker. A file name alone is not enough.
+_installer_nginx_detected() { # domain webroot media_dir subs_webroot subs_port
+    local domain="$1" webroot="$2" media_dir="$3" subs_webroot="$4" subs_port="$5"
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+    local enab="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+    local confd="${NGINX_CONF_D:-/etc/nginx/conf.d}"
+    local acme media subs
+    acme=$(_installer_site_content "$avail" "$enab" xray-acme) || acme=""
+    if [[ -n "$acme" ]]; then
+        if grep -Fq '# managed by xray-subscription' <<<"$acme"; then return 0; fi
+        if grep -Fq '.well-known/acme-challenge' <<<"$acme"; then
+            if [[ -n "$domain" ]] && grep -Fq "server_name $domain" <<<"$acme"; then return 0; fi
+            if [[ -n "$webroot" ]] && grep -Fq "root $webroot;" <<<"$acme"; then return 0; fi
+        fi
+    fi
+    media=$(_installer_site_content "$avail" "$enab" xray-media-portal) || media=""
+    if [[ -n "$media" ]]; then
+        if grep -Fq '# managed by xray-subscription (xray-media-portal)' <<<"$media"; then return 0; fi
+        if grep -Fq "listen 127.0.0.1:${MEDIA_HTTP_PORT:-8080}" <<<"$media" \
+           && grep -Fq "root $media_dir;" <<<"$media"; then return 0; fi
+    fi
+    subs=$(_installer_site_content "$avail" "$enab" xray-subscriptions) || subs=""
+    if [[ -n "$subs" ]]; then
+        if grep -Fq '# managed by xray-subscription (xray-subscriptions)' <<<"$subs"; then return 0; fi
+        if grep -Fq "listen $subs_port ssl" <<<"$subs" \
+           && grep -Fq "root $subs_webroot;" <<<"$subs" \
+           && grep -Fq '/sub/' <<<"$subs"; then return 0; fi
+    fi
+    if grep -rlF '# managed by xray-subscription' "$confd" 2>/dev/null | grep -q .; then
+        return 0
+    fi
+    return 1
+}
+
+# An already issued Let's Encrypt certificate can be reused on a reinstall when
+# it covers the domain and is valid for more than the requested number of days.
+certificate_valid_for_domain() { # domain [min_days]
+    local domain="$1" min_days="${2:-15}"
+    local live="${LE_LIVE:-/etc/letsencrypt/live}/$domain"
+    local full="$live/fullchain.pem" key="$live/privkey.pem" text
+    [[ -s "$full" && -s "$key" ]] || return 1
+    have openssl || return 1
+    openssl x509 -in "$full" -noout -checkend "$(( min_days * 86400 ))" >/dev/null 2>&1 || return 1
+    text=$(openssl x509 -in "$full" -noout -text 2>/dev/null) || return 1
+    grep -Fq "$domain" <<<"$text" || return 1
+    return 0
+}
+
 detect_acme_mode() {
     local settings="${SETTINGS_FILE:-$XRAY_ETC/.settings}"
     local domain webroot media_dir subs_webroot subs_port
@@ -1276,6 +1334,16 @@ detect_acme_mode() {
         return 0
     fi
     if _acme_port80_in_use; then
+        if _installer_nginx_detected "$domain" "$webroot" "$media_dir" "$subs_webroot" "$subs_port" \
+           && have nginx; then
+            ACME_MODE="managed-nginx"
+            ACME_WEBROOT="${webroot:-${ACME_WEBROOT:-$ACME_WEBROOT_DEFAULT}}"
+            [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
+                "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-media-portal 2>/dev/null)" ]] \
+                && ACME_MEDIA_MANAGED=1
+            ACME_DETECT_REASON="порт 80 занят управляемым Nginx установщика; используем наш webroot"
+            return 0
+        fi
         ACME_MODE="existing-webroot"
         ACME_DETECT_REASON="порт 80 занят веб-сервером, который не доказано принадлежит установщику"
     else
@@ -4176,36 +4244,45 @@ fi
 # known. Here it becomes the final set: MIGRATE ORs the selected transports
 # into the live set and keeps the live ports of transports that already exist;
 # CLEAN replaces the set and asks for an explicit removal confirmation.
-FINAL_TCP=0; FINAL_XHTTP=0; FINAL_HY2=0
-FINAL_TCP_PORT=0; FINAL_XHTTP_PORT=0; FINAL_HY2_PORT=0
-if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
-    FINAL_TCP=$(( EXISTING_TCP | SEL_TCP ))
-    FINAL_XHTTP=$(( EXISTING_XHTTP | SEL_XHTTP ))
-    FINAL_HY2=$(( EXISTING_HY2 | SEL_HY2 ))
-    # Existing transport not selected: keep its live port. Existing selected:
-    # the prompt already defaulted to the live port, so the current value is
-    # correct (an explicitly different value is an operator change). New
-    # selected: use the prompted/default port.
-    FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
-    # Existing transport not selected: keep its live port. Existing selected:
-    # the prompt already defaulted to the live port, so the current value is
-    # correct (an explicitly different value is an operator change). New
-    # selected: use the prompted/default port.
-    if [[ "$FINAL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$SEL_TCP" == 0 ]]; then FINAL_TCP_PORT="$OLD_TCP_PORT"; fi
-    if [[ "$FINAL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$SEL_XHTTP" == 0 ]]; then FINAL_XHTTP_PORT="$OLD_XHTTP_PORT"; fi
-    if [[ "$FINAL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$SEL_HY2" == 0 ]]; then FINAL_HY2_PORT="$OLD_HY2_PORT"; fi
-else
-    FINAL_TCP="$SEL_TCP"; FINAL_XHTTP="$SEL_XHTTP"; FINAL_HY2="$SEL_HY2"
-    FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
-    # CLEAN: a transport that existed was prompted with its live port as the
-    # default; a clean install must use the new default unless the operator
-    # explicitly entered a different value.
-    if [[ "$EXISTING_ANY" == 1 ]]; then
-        if [[ "$SEL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$TCP_PORT" == "$OLD_TCP_PORT" && "$DEF_TCP_PORT" != "$OLD_TCP_PORT" ]]; then FINAL_TCP_PORT="$DEF_TCP_PORT"; fi
-        if [[ "$SEL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$XHTTP_PORT" == "$OLD_XHTTP_PORT" && "$DEF_XHTTP_PORT" != "$OLD_XHTTP_PORT" ]]; then FINAL_XHTTP_PORT="$DEF_XHTTP_PORT"; fi
-        if [[ "$SEL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$HY2_PORT" == "$OLD_HY2_PORT" && "$DEF_HY2_PORT" != "$OLD_HY2_PORT" ]]; then FINAL_HY2_PORT="$DEF_HY2_PORT"; fi
+#
+# Kept as a function so the decision can be exercised without driving the whole
+# wizard. It reads only the globals below and writes only FINAL_*:
+#   in : MIGRATE EXISTING_ANY EXISTING_{TCP,XHTTP,HY2} SEL_{TCP,XHTTP,HY2}
+#        {TCP,XHTTP,HY2}_PORT OLD_*_PORT DEF_*_PORT
+#   out: FINAL_{TCP,XHTTP,HY2} FINAL_{TCP,XHTTP,HY2}_PORT
+# {TCP,XHTTP,HY2}_PORT already holds the plan value here, i.e. 0 for a transport
+# that is not selected. That is deliberate, and each branch handles it: MIGRATE
+# restores OLD_*_PORT for a live transport that was not re-selected, while CLEAN
+# keeps 0 for the transport it is removing.
+resolve_final_plan() {
+    FINAL_TCP=0; FINAL_XHTTP=0; FINAL_HY2=0
+    FINAL_TCP_PORT=0; FINAL_XHTTP_PORT=0; FINAL_HY2_PORT=0
+    if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
+        FINAL_TCP=$(( EXISTING_TCP | SEL_TCP ))
+        FINAL_XHTTP=$(( EXISTING_XHTTP | SEL_XHTTP ))
+        FINAL_HY2=$(( EXISTING_HY2 | SEL_HY2 ))
+        # Existing transport not selected: keep its live port. Existing selected:
+        # the prompt already defaulted to the live port, so the current value is
+        # correct (an explicitly different value is an operator change). New
+        # selected: use the prompted/default port.
+        FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
+        if [[ "$FINAL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$SEL_TCP" == 0 ]]; then FINAL_TCP_PORT="$OLD_TCP_PORT"; fi
+        if [[ "$FINAL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$SEL_XHTTP" == 0 ]]; then FINAL_XHTTP_PORT="$OLD_XHTTP_PORT"; fi
+        if [[ "$FINAL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$SEL_HY2" == 0 ]]; then FINAL_HY2_PORT="$OLD_HY2_PORT"; fi
+    else
+        FINAL_TCP="$SEL_TCP"; FINAL_XHTTP="$SEL_XHTTP"; FINAL_HY2="$SEL_HY2"
+        FINAL_TCP_PORT="$TCP_PORT"; FINAL_XHTTP_PORT="$XHTTP_PORT"; FINAL_HY2_PORT="$HY2_PORT"
+        # CLEAN: a transport that existed was prompted with its live port as the
+        # default; a clean install must use the new default unless the operator
+        # explicitly entered a different value.
+        if [[ "$EXISTING_ANY" == 1 ]]; then
+            if [[ "$SEL_TCP" == 1 && "$EXISTING_TCP" == 1 && "$TCP_PORT" == "$OLD_TCP_PORT" && "$DEF_TCP_PORT" != "$OLD_TCP_PORT" ]]; then FINAL_TCP_PORT="$DEF_TCP_PORT"; fi
+            if [[ "$SEL_XHTTP" == 1 && "$EXISTING_XHTTP" == 1 && "$XHTTP_PORT" == "$OLD_XHTTP_PORT" && "$DEF_XHTTP_PORT" != "$OLD_XHTTP_PORT" ]]; then FINAL_XHTTP_PORT="$DEF_XHTTP_PORT"; fi
+            if [[ "$SEL_HY2" == 1 && "$EXISTING_HY2" == 1 && "$HY2_PORT" == "$OLD_HY2_PORT" && "$DEF_HY2_PORT" != "$OLD_HY2_PORT" ]]; then FINAL_HY2_PORT="$DEF_HY2_PORT"; fi
+        fi
     fi
-fi
+}
+resolve_final_plan
 # A final set must be non-empty; the parser guarantees this for the selection,
 # and MIGRATE/OR of a non-empty existing set is non-empty.
 (( FINAL_TCP == 1 || FINAL_XHTTP == 1 || FINAL_HY2 == 1 )) \
@@ -4362,13 +4439,17 @@ case "$ACME_MODE" in
 esac
 
 # Настоящий сертификат домена. Никаких self-signed fallback и unsafe registration.
-note "Запрос сертификата Let's Encrypt для $DOMAIN ..."
-if ! certbot_certonly_run "$DOMAIN" "$LE_EMAIL" "$ACME_WEBROOT" > "$CERT_LOG" 2>&1; then
-    tail -n 12 "$CERT_LOG" >&2 || true
-    die "Не удалось получить сертификат Let's Encrypt. Установка прекращена (без self-signed и insecure)."
-fi
 CERT_FILE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/fullchain.pem"
 KEY_FILE="${LE_LIVE:-/etc/letsencrypt/live}/$DOMAIN/privkey.pem"
+if [[ "$ACME_MODE" == managed-nginx ]] && certificate_valid_for_domain "$DOMAIN" 15; then
+    note "Сертификат $DOMAIN уже валиден более 15 дней; ACME-выпуск пропущен, используется существующий сертификат."
+else
+    note "Запрос сертификата Let's Encrypt для $DOMAIN ..."
+    if ! certbot_certonly_run "$DOMAIN" "$LE_EMAIL" "$ACME_WEBROOT" > "$CERT_LOG" 2>&1; then
+        tail -n 12 "$CERT_LOG" >&2 || true
+        die "Не удалось получить сертификат Let's Encrypt. Установка прекращена (без self-signed и insecure)."
+    fi
+fi
 [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || die "Сертификат не создан."
 # P1-7: legacy lineages keep authenticator=standalone and would conflict with
 # the nginx we just started. Switch them to the ACME webroot before the
@@ -4384,7 +4465,7 @@ install -m 644 -o root -g xray "$CERT_FILE" "$TLS_DIR/fullchain.pem"
 install -m 640 -o root -g xray "$KEY_FILE" "$TLS_DIR/privkey.pem"
 CERT_FILE="$TLS_DIR/fullchain.pem"; KEY_FILE="$TLS_DIR/privkey.pem"
 xray_access_setup
-note "Сертификат Let's Encrypt получен: $DOMAIN"
+note "Сертификат для $DOMAIN установлен и готов к использованию."
 
 # Xray-core install only when a VLESS transport is selected.
 if [[ "$SEL_TCP" == 1 || "$SEL_XHTTP" == 1 ]]; then

@@ -237,6 +237,9 @@ STUB
 #!/usr/bin/env bash
 case "${1:-}" in
   uuid) printf '%s\n' "${XW_UUID:-11111111-1111-1111-1111-111111111111}" ;;
+  x25519) printf 'PrivateKey: %s\nPassword: %s\n' \
+      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
+      'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=' ;;
   version) printf '%s\n' "Xray ${XW_XRAY_VERSION:-v26.11.9}" ;;
   run) [[ "${2:-}" == "-test" ]] && { [[ "${XW_XRAY_TEST_OK:-1}" == 1 ]] || exit 1; exit 0; } || exit 0 ;;
   *) exit 0 ;;

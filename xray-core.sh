@@ -169,17 +169,25 @@ port_defaults() {
 compute_port_plan() {
     local st="${1:-0}" sx="${2:-0}" sh="${3:-0}"
     local tcp="${4:-443}" xhttp="${5:-8443}" hy2="${6:-443}"
-    local p
-    for p in "$tcp" "$xhttp" "$hy2"; do
-        [[ "$p" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$p'" || return 1
-        (( p >= 1 && p <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$p'" || return 1
-    done
     PLAN_TCP_PORT=0; PLAN_XHTTP_PORT=0; PLAN_HY2_PORT=0
-    if [[ "$st" == 1 ]]; then PLAN_TCP_PORT="$tcp"; fi
-    if [[ "$sx" == 1 ]]; then PLAN_XHTTP_PORT="$xhttp"; fi
-    if [[ "$sh" == 1 ]]; then PLAN_HY2_PORT="$hy2"; fi
-    if [[ "$st" == 1 && "$sx" == 1 && "$tcp" == "$xhttp" ]]; then
-        core_err "TCP-порты VLESS TCP и VLESS XHTTP должны различаться ($tcp)." || return 1
+    # 0 means "transport not selected": keep its port zero and do not validate it.
+    if [[ "$st" == 1 ]]; then
+        [[ "$tcp" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$tcp'" || return 1
+        (( tcp >= 1 && tcp <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$tcp'" || return 1
+        PLAN_TCP_PORT="$tcp"
+    fi
+    if [[ "$sx" == 1 ]]; then
+        [[ "$xhttp" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$xhttp'" || return 1
+        (( xhttp >= 1 && xhttp <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$xhttp'" || return 1
+        PLAN_XHTTP_PORT="$xhttp"
+    fi
+    if [[ "$sh" == 1 ]]; then
+        [[ "$hy2" =~ ^[0-9]+$ ]] || core_err "Порт должен быть числом: '$hy2'" || return 1
+        (( hy2 >= 1 && hy2 <= 65535 )) || core_err "Порт вне диапазона 1-65535: '$hy2'" || return 1
+        PLAN_HY2_PORT="$hy2"
+    fi
+    if [[ "$st" == 1 && "$sx" == 1 && "$PLAN_TCP_PORT" == "$PLAN_XHTTP_PORT" ]]; then
+        core_err "TCP-порты VLESS TCP и VLESS XHTTP должны различаться ($PLAN_TCP_PORT)." || return 1
     fi
     # TCP and UDP port numbers may coincide — different transport protocols.
     return 0
@@ -861,6 +869,56 @@ _detect_acme_managed() { # domain webroot media_dir subs_webroot subs_port
     return 0
 }
 
+# Strong evidence that port 80 is held by OUR nginx, not a foreign web server:
+# one of the installer's vhosts must be present with matching content, or a
+# conf.d snippet must carry the installer marker. A file name alone is not enough.
+_installer_nginx_detected() { # domain webroot media_dir subs_webroot subs_port
+    local domain="$1" webroot="$2" media_dir="$3" subs_webroot="$4" subs_port="$5"
+    local avail="${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}"
+    local enab="${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}"
+    local confd="${NGINX_CONF_D:-/etc/nginx/conf.d}"
+    local acme media subs
+    acme=$(_installer_site_content "$avail" "$enab" xray-acme) || acme=""
+    if [[ -n "$acme" ]]; then
+        if grep -Fq '# managed by xray-subscription' <<<"$acme"; then return 0; fi
+        if grep -Fq '.well-known/acme-challenge' <<<"$acme"; then
+            if [[ -n "$domain" ]] && grep -Fq "server_name $domain" <<<"$acme"; then return 0; fi
+            if [[ -n "$webroot" ]] && grep -Fq "root $webroot;" <<<"$acme"; then return 0; fi
+        fi
+    fi
+    media=$(_installer_site_content "$avail" "$enab" xray-media-portal) || media=""
+    if [[ -n "$media" ]]; then
+        if grep -Fq '# managed by xray-subscription (xray-media-portal)' <<<"$media"; then return 0; fi
+        if grep -Fq "listen 127.0.0.1:${MEDIA_HTTP_PORT:-8080}" <<<"$media" \
+           && grep -Fq "root $media_dir;" <<<"$media"; then return 0; fi
+    fi
+    subs=$(_installer_site_content "$avail" "$enab" xray-subscriptions) || subs=""
+    if [[ -n "$subs" ]]; then
+        if grep -Fq '# managed by xray-subscription (xray-subscriptions)' <<<"$subs"; then return 0; fi
+        if grep -Fq "listen $subs_port ssl" <<<"$subs" \
+           && grep -Fq "root $subs_webroot;" <<<"$subs" \
+           && grep -Fq '/sub/' <<<"$subs"; then return 0; fi
+    fi
+    if grep -rlF '# managed by xray-subscription' "$confd" 2>/dev/null | grep -q .; then
+        return 0
+    fi
+    return 1
+}
+
+# An already issued Let's Encrypt certificate can be reused on a reinstall when
+# it covers the domain and is valid for more than the requested number of days.
+certificate_valid_for_domain() { # domain [min_days]
+    local domain="$1" min_days="${2:-15}"
+    local live="${LE_LIVE:-/etc/letsencrypt/live}/$domain"
+    local full="$live/fullchain.pem" key="$live/privkey.pem" text
+    [[ -s "$full" && -s "$key" ]] || return 1
+    have openssl || return 1
+    openssl x509 -in "$full" -noout -checkend "$(( min_days * 86400 ))" >/dev/null 2>&1 || return 1
+    text=$(openssl x509 -in "$full" -noout -text 2>/dev/null) || return 1
+    grep -Fq "$domain" <<<"$text" || return 1
+    return 0
+}
+
 detect_acme_mode() {
     local settings="${SETTINGS_FILE:-$XRAY_ETC/.settings}"
     local domain webroot media_dir subs_webroot subs_port
@@ -888,6 +946,16 @@ detect_acme_mode() {
         return 0
     fi
     if _acme_port80_in_use; then
+        if _installer_nginx_detected "$domain" "$webroot" "$media_dir" "$subs_webroot" "$subs_port" \
+           && have nginx; then
+            ACME_MODE="managed-nginx"
+            ACME_WEBROOT="${webroot:-${ACME_WEBROOT:-$ACME_WEBROOT_DEFAULT}}"
+            [[ -n "$(_installer_site_content "${NGINX_SITES_AVAILABLE:-/etc/nginx/sites-available}" \
+                "${NGINX_SITES_ENABLED:-/etc/nginx/sites-enabled}" xray-media-portal 2>/dev/null)" ]] \
+                && ACME_MEDIA_MANAGED=1
+            ACME_DETECT_REASON="порт 80 занят управляемым Nginx установщика; используем наш webroot"
+            return 0
+        fi
         ACME_MODE="existing-webroot"
         ACME_DETECT_REASON="порт 80 занят веб-сервером, который не доказано принадлежит установщику"
     else

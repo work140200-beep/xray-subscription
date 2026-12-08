@@ -217,6 +217,18 @@ slice_selection() {
     if compute_port_plan 0 1 0 443 8443 443 >/dev/null 2>&1; then
         assert_eq "plan: explicit xhttp port honored" "0:8443:0" "$PLAN_TCP_PORT:$PLAN_XHTTP_PORT:$PLAN_HY2_PORT"
     else bad "plan: explicit xhttp port honored" "compute_port_plan failed"; fi
+    # Unselected transports keep port 0; only selected ports are validated.
+    if compute_port_plan 0 1 1 0 8443 443 >/dev/null 2>&1; then
+        assert_eq "plan: xhttp+hy2 keeps tcp zero" "0:8443:443" "$PLAN_TCP_PORT:$PLAN_XHTTP_PORT:$PLAN_HY2_PORT"
+    else bad "plan: xhttp+hy2 keeps tcp zero" "compute_port_plan failed"; fi
+    if compute_port_plan 1 1 0 443 8443 0 >/dev/null 2>&1; then
+        assert_eq "plan: tcp+xhttp keeps hy2 zero" "443:8443:0" "$PLAN_TCP_PORT:$PLAN_XHTTP_PORT:$PLAN_HY2_PORT"
+    else bad "plan: tcp+xhttp keeps hy2 zero" "compute_port_plan failed"; fi
+    if compute_port_plan 0 0 1 0 0 443 >/dev/null 2>&1; then
+        assert_eq "plan: hy2 only zeroes tcp/xhttp" "0:0:443" "$PLAN_TCP_PORT:$PLAN_XHTTP_PORT:$PLAN_HY2_PORT"
+    else bad "plan: hy2 only zeroes tcp/xhttp" "compute_port_plan failed"; fi
+    assert_false "selected tcp port 0 rejected" "$(compute_port_plan 1 0 0 0 8443 443 >/dev/null 2>&1; echo $?)"
+    assert_false "selected xhttp port 0 rejected" "$(compute_port_plan 0 1 0 0 0 443 >/dev/null 2>&1; echo $?)"
 }
 
 # ─────────────────────────── SLICE 2: users.json ────────────────────────────
@@ -1134,7 +1146,72 @@ DEFEOF
 }
 
 
-# ─────────────────── SLICE 24: P0-2 ACME_WEBROOT in .settings ────────────────
+# ─────────────────── SLICE 24: reinstall keeps managed nginx + valid cert ────
+slice_reinstall_managed() {
+    hdr "SLICE 24 — reinstall: own nginx and valid certificate are reused"
+    needs_core "reinstall" || return 0
+    local d; d=$(tmp_dir)
+    local avail="$d/sites-available" enab="$d/sites-enabled" confd="$d/conf.d"
+    local web="$d/acme" live="$d/letsencrypt/live" domain="vpn.example.com"
+    mkdir -p "$avail" "$enab" "$confd" "$web" "$live/$domain"
+    printf 'domain: %s\nacme_webroot: %s\nsubs_port: 9443\n' "$domain" "$web" > "$d/.settings"
+    cat > "$avail/xray-acme" <<EOF
+server {
+    listen 80;
+    server_name $domain;
+    root $web;
+    location ^~ /.well-known/acme-challenge/ { root $web; }
+}
+EOF
+    ln -sfn "$avail/xray-acme" "$enab/xray-acme"
+    # Every sandbox variable is exported INSIDE a subshell, never at slice level:
+    # an exported SETTINGS_FILE/XRAY_ETC survives this slice and silently breaks
+    # later ones (installed_transports() then reads a deleted .settings and the
+    # v8 menu loses its "tcp=… xhttp=… hy2=…" line).
+    sandbox_env() {
+        export NGINX_SITES_AVAILABLE="$avail" NGINX_SITES_ENABLED="$enab" NGINX_CONF_D="$confd"
+        export LE_LIVE="$live" SETTINGS_FILE="$d/.settings" XRAY_ETC="$d"
+        export MEDIA_PORTAL_DIR="$d/media" SUBS_WEBROOT="$d/subs"
+        have() { [[ "$1" == nginx ]]; }
+        port_in_use() { [[ "$2" == 80 ]]; }
+        systemctl() { return 3; }
+    }
+    (
+        sandbox_env
+        detect_acme_mode
+        [[ "$ACME_MODE" == managed-nginx ]] || exit 1
+        [[ "$ACME_WEBROOT" == "$web" ]] || exit 1
+    )
+    assert_eq "managed nginx on port 80 keeps our ACME webroot" "0" "$?"
+
+    # Foreign vhost with port 80 busy must still be classified as foreign.
+    rm -f "$avail/xray-acme" "$enab/xray-acme"
+    cat > "$avail/foreign-site" <<EOF
+server { listen 80; server_name $domain; root $d/foreign; location / { return 200 "foreign"; } }
+EOF
+    ln -sfn "$avail/foreign-site" "$enab/foreign-site"
+    (
+        sandbox_env
+        detect_acme_mode
+        [[ "$ACME_MODE" == existing-webroot ]] || exit 1
+    )
+    assert_eq "foreign web server on port 80 stays existing-webroot" "0" "$?"
+
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$live/$domain/privkey.pem" -out "$live/$domain/fullchain.pem" \
+        -days 30 -subj "/CN=$domain" >/dev/null 2>&1
+    assert_true "valid LE certificate reused" \
+        "$(LE_LIVE="$live" certificate_valid_for_domain "$domain" 15 >/dev/null 2>&1; echo $?)"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$live/$domain/privkey.pem" -out "$live/$domain/fullchain.pem" \
+        -days 5 -subj "/CN=$domain" >/dev/null 2>&1
+    assert_false "short-lived LE certificate triggers renewal" \
+        "$(LE_LIVE="$live" certificate_valid_for_domain "$domain" 15 >/dev/null 2>&1; echo $?)"
+    unset -f sandbox_env
+    rm -rf "$d"
+}
+
+# ─────────────────── SLICE 25: P0-2 ACME_WEBROOT in .settings ────────────────
 slice_p0_webroot() {
     hdr "SLICE 24 — P0-2: acme_webroot persisted, loaded, verified per command"
     needs_core "slice24" || return 0
@@ -1403,6 +1480,81 @@ JSON
     assert_contains "installer migrates legacy config" 'migrate_users_from_config' "$inst"
     assert_contains "installer checks UUID match" 'migration_uuid_check' "$inst"
     rm -rf "$d"
+}
+
+
+# ─────────────── SLICE 27b: final transport/port plan (CLEAN vs MIGRATE) ─────
+# The wizard's final set/port decision is exercised through the REAL
+# resolve_final_plan() from the installer, not a copy: a transport that is not
+# selected arrives here with port 0 (that is what compute_port_plan returns for
+# it), and these cases pin what each branch must do with that zero.
+slice_final_plan() {
+    hdr "SLICE 27b — final plan: CLEAN drops deselected transports, MIGRATE keeps live ports"
+    local inst="$ROOT/xray-manager-subscription.sh" fn
+    fn=$(sed -n '/^resolve_final_plan() {/,/^}/p' "$inst")
+    [[ -n "$fn" ]] || { bad "final plan: resolve_final_plan is defined" "not found in $inst"; return 0; }
+    ok "final plan: resolve_final_plan is defined"
+    final_plan() { # migrate exist_any e_tcp e_xhttp e_hy2 sel_tcp sel_xhttp sel_hy2 tcp xhttp hy2 old_tcp old_xhttp old_hy2 def_tcp def_xhttp def_hy2
+        (
+            MIGRATE=$1; EXISTING_ANY=$2
+            EXISTING_TCP=$3; EXISTING_XHTTP=$4; EXISTING_HY2=$5
+            SEL_TCP=$6; SEL_XHTTP=$7; SEL_HY2=$8
+            TCP_PORT=$9; XHTTP_PORT=${10}; HY2_PORT=${11}
+            OLD_TCP_PORT=${12}; OLD_XHTTP_PORT=${13}; OLD_HY2_PORT=${14}
+            DEF_TCP_PORT=${15}; DEF_XHTTP_PORT=${16}; DEF_HY2_PORT=${17}
+            eval "$fn"
+            resolve_final_plan
+            printf '%s:%s %s:%s %s:%s' \
+                "$FINAL_TCP" "$FINAL_TCP_PORT" \
+                "$FINAL_XHTTP" "$FINAL_XHTTP_PORT" "$FINAL_HY2" "$FINAL_HY2_PORT"
+        )
+    }
+    # Columns: migrate exist_any e_tcp e_xhttp e_hy2 sel_tcp sel_xhttp sel_hy2
+    #          tcp xhttp hy2  old_tcp old_xhttp old_hy2  def_tcp def_xhttp def_hy2
+    # 1. CLEAN: the selected transport keeps its previous port (Enter, DEF==OLD).
+    assert_eq "final: CLEAN keeps the previous port of a re-selected transport" \
+        "0:0 1:8443 0:0" \
+        "$(final_plan 0 1 0 1 0  0 1 0  0 8443 0  443 8443 443  443 8443 443)"
+    # 2. CLEAN: an explicitly entered different port wins.
+    assert_eq "final: CLEAN honours an explicit port change" \
+        "0:0 1:9443 0:0" \
+        "$(final_plan 0 1 0 1 0  0 1 0  0 9443 0  443 8443 443  443 8443 443)"
+    # 2b. CLEAN: Enter on a live transport whose default differs -> new default,
+    #     not the old port (a clean install must not inherit the live port).
+    assert_eq "final: CLEAN uses the new default when Enter keeps the old port" \
+        "0:0 1:443 0:0" \
+        "$(final_plan 0 1 0 1 0  0 1 0  0 8443 0  443 8443 443  443 443 443)"
+    # 3. CLEAN: a transport that existed but is no longer selected is removed and
+    #    must carry port 0 - never its old port, even though OLD is non-zero.
+    assert_eq "final: CLEAN drops a deselected transport with port 0" \
+        "0:0 0:0 0:0" \
+        "$(final_plan 0 1 0 1 0  0 0 0  0 0 0  443 8443 443  443 8443 443)"
+    # 4. CLEAN: a transport that never existed is added with its planned port.
+    assert_eq "final: CLEAN adds a new transport with its planned port" \
+        "0:0 0:0 1:443" \
+        "$(final_plan 0 1 1 0 0  0 0 1  0 0 443  443 0 0  443 8443 443)"
+    # 5. CLEAN: several transports selected, the rest stay off at port 0.
+    assert_eq "final: CLEAN keeps only the selected subset" \
+        "1:443 1:8443 0:0" \
+        "$(final_plan 0 1 1 1 1  1 1 0  443 8443 0  443 8443 443  443 8443 443)"
+    # 5b. The G1-G3 shape: xhttp+hy2 selected, tcp unselected (plan value 0).
+    assert_eq "final: CLEAN xhttp+hy2 leaves tcp off at port 0" \
+        "0:0 1:8443 1:443" \
+        "$(final_plan 0 1 0 1 1  0 1 1  0 8443 443  0 8443 443  443 8443 443)"
+    # 6. MIGRATE: a live transport that was not re-selected keeps its OLD port,
+    #    i.e. the plan's 0 must be repaired, not propagated.
+    assert_eq "final: MIGRATE repairs the plan zero for a live transport" \
+        "1:443 1:8443 0:0" \
+        "$(final_plan 1 1 1 1 0  0 1 0  0 8443 0  443 8443 0  443 8443 443)"
+    # 7. MIGRATE: a transport that is neither live nor selected stays off.
+    assert_eq "final: MIGRATE keeps an absent transport off" \
+        "1:443 1:8443 0:0" \
+        "$(final_plan 1 1 1 1 0  1 1 0  443 8443 0  443 8443 0  443 8443 443)"
+    # 8. Fresh install (nothing existed): the final set is exactly the selection.
+    assert_eq "final: fresh install mirrors the selection" \
+        "0:0 1:8443 0:0" \
+        "$(final_plan 0 0 0 0 0  0 1 0  0 8443 0  0 0 0  443 8443 443)"
+    unset -f final_plan
 }
 
 
@@ -3658,7 +3810,7 @@ EOF2
     rm -rf "$d"
 }
 case "$SLICE" in
-    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal; slice_media_guard; slice_media_review2 ;;
+    all)      slice_selection; slice_users; slice_config; slice_xray; slice_uri; slice_cascade; slice_cert; slice_hy2; slice_menu; slice_safety; slice_sync; slice_embed; slice_reality; slice_renew; slice_docs; slice_access; slice_hook_roles; slice_webroot; slice_hy2only; slice_routing_subs; slice_reality_v2; slice_portability; slice_p0_nginx; slice_reinstall_managed; slice_p0_webroot; slice_p0_hook_combos; slice_p1_renew; slice_p1_clean_migrate; slice_final_plan; slice_p1_backup; slice_p1_shared_cert; slice_p2_ipv6; slice_p2_reality_selected; slice_p2_tls_external; slice_v2_verify_ports; slice_v2_confirm_order; slice_v2_migrate_dedup; slice_v2_certbot_args; slice_v2_strict_dns; slice_v2_tls_strict; slice_v2_webroot_no_nginx; slice_v2_acme_domain; slice_v2_port_owner; slice_v2_rollback_manifest; slice_v6_hook; slice_v6_endpoint_cert; slice_v7_cert_lifecycle; slice_v8_main_menu; slice_v8_hy2_cascade; slice_media_portal; slice_media_guard; slice_media_review2 ;;
     selection) slice_selection ;;
     users)    slice_users ;;
     config)   slice_config ;;
@@ -3685,10 +3837,12 @@ case "$SLICE" in
     reality2) slice_reality_v2 ;;
     portability) slice_portability ;;
     p0nginx) slice_p0_nginx ;;
+    reinstall) slice_reinstall_managed ;;
     p0webroot) slice_p0_webroot ;;
     p0hook) slice_p0_hook_combos ;;
     p1renew) slice_p1_renew ;;
     p1clean) slice_p1_clean_migrate ;;
+    finalplan) slice_final_plan ;;
     p1backup) slice_p1_backup ;;
     p1shared) slice_p1_shared_cert ;;
     p2ipv6) slice_p2_ipv6 ;;

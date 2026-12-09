@@ -63,6 +63,7 @@ while true; do
     add() { n=$((n+1)); item "$n" "$1" "$2"; CMDS+=("$1"); }
 
     section 'УСТАНОВКА И СЛУЖБЫ'
+    add reinstall       'полный мастер: выбор транспортов заново'
     add startservices   'запустить выбранные службы'
     add stopservices    'остановить выбранные службы'
     add servicestatus   'статус служб'

@@ -4756,6 +4756,12 @@ WantedBy=multi-user.target
 HY2UNIT
 fi
 
+# Keep a runnable copy so the management menu can re-open the full wizard
+# (punkt 1) later, with the same transport selector as a fresh install.
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    install -m 0755 "${BASH_SOURCE[0]}" "$BIN_DIR/xray-installer.sh" >/dev/null 2>&1 || true
+fi
+
 # ═══ Управляющая команда xrayctl + совместимые обёртки ═══════════════════════
 cat > "$BIN_DIR/xrayctl" <<'XRAYCTL_EOF'
 #!/bin/bash
@@ -5591,6 +5597,10 @@ NGINX_SUB_EOF
         refresh_subs
         printf 'Домен подписок: %s (vhost, TLS и URL проверены)\n' "$domain"
     fi ;;
+  reinstall)
+    [[ -x "$BIN_DIR/xray-installer.sh" ]] \
+        || die "Мастер не найден: $BIN_DIR/xray-installer.sh. Переустановите скрипт."
+    exec bash "$BIN_DIR/xray-installer.sh" --install ;;
   addhy2)
     add_hy2 ;;
   hy2sync)
@@ -5623,7 +5633,7 @@ NGINX_SUB_EOF
     xray_access_setup
     restart_xray; restart_hy2; refresh_subs; printf 'Сертификат обновлён.\n' ;;
   note_menu) printf '1) Новый shortId\n2) Fingerprint\n' ;;
-  menu|*) printf 'xrayctl: addhy2 mainuser newuser rmuser userlist sharelink setcascade unsetcascade routingmode disable_routing setmask setdomain subscription setsubdomain hy2sync hy2restart renewgeo xray-check fixcert\n' ;;
+  menu|*) printf 'xrayctl: reinstall addhy2 mainuser newuser rmuser userlist sharelink setcascade unsetcascade routingmode disable_routing setmask setdomain subscription setsubdomain hy2sync hy2restart renewgeo xray-check fixcert\n' ;;
 esac
 XRAYCTL_EOF
 chmod 755 "$BIN_DIR/xrayctl"
@@ -5711,6 +5721,7 @@ while true; do
     add() { n=$((n+1)); item "$n" "$1" "$2"; CMDS+=("$1"); }
 
     section 'УСТАНОВКА И СЛУЖБЫ'
+    add reinstall       'полный мастер: выбор транспортов заново'
     add startservices   'запустить выбранные службы'
     add stopservices    'остановить выбранные службы'
     add servicestatus   'статус служб'

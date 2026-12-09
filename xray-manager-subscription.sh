@@ -328,7 +328,15 @@ rollback_install() {
         while IFS=$'\t' read -r src name; do
             [[ -n "$src" ]] || continue
             if [[ -e "$src" || -L "$src" ]]; then
-                rm -f "$src" 2>/dev/null || { note "Не удалён новый файл: $src"; rc=1; }
+                # Only paths that were ABSENT before installation reach this
+                # branch. Files and symlinks are unlinked; a directory that did
+                # not exist before can be removed recursively because nothing
+                # inside it could predate the installer.
+                if [[ -d "$src" && ! -L "$src" ]]; then
+                    rm -rf -- "$src" 2>/dev/null || { note "Не удалён новый файл: $src"; rc=1; }
+                else
+                    rm -f "$src" 2>/dev/null || { note "Не удалён новый файл: $src"; rc=1; }
+                fi
             fi
         done < "$bk/absent"
     fi
@@ -3445,6 +3453,27 @@ installer_owned_commands() {
 backup_manifest() {
     printf '%s\t%s\n' "$XRAY_ETC" xray "$HY2_ETC" hysteria "$SUBS_WEBROOT" subs-webroot
     printf '%s\t%s\n' "$MEDIA_PORTAL_DIR" media-portal
+    # Child paths must also be in the manifest: when the parent directory
+    # already existed, rollback has to unlink files/dirs created during the
+    # aborted install instead of leaving them behind partially.
+    printf '%s\t%s\n' "$XRAY_ETC/config.json"              xray-config
+    printf '%s\t%s\n' "$XRAY_ETC/users.json"               xray-users
+    printf '%s\t%s\n' "$XRAY_ETC/.keys"                    xray-keys
+    printf '%s\t%s\n' "$XRAY_ETC/.settings"                xray-settings
+    printf '%s\t%s\n' "$XRAY_ETC/lib.sh"                   xray-lib
+    printf '%s\t%s\n' "$XRAY_ETC/server-address"           xray-server-address
+    printf '%s\t%s\n' "$XRAY_ETC/subscription-domain"      xray-subscription-domain
+    printf '%s\t%s\n' "$XRAY_ETC/subscription-scheme"      xray-subscription-scheme
+    printf '%s\t%s\n' "$XRAY_ETC/subscriptions"            xray-subscriptions
+    printf '%s\t%s\n' "$XRAY_ETC/tls"                      xray-tls
+    printf '%s\t%s\n' "$XRAY_ETC/tls/fullchain.pem"        xray-tls-fullchain
+    printf '%s\t%s\n' "$XRAY_ETC/tls/privkey.pem"          xray-tls-privkey
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs"                 xray-tls-subs
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs/fullchain.pem"    xray-tls-subs-fullchain
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs/privkey.pem"     xray-tls-subs-privkey
+    printf '%s\t%s\n' "$HY2_ETC/config.yaml"               hy2-config
+    printf '%s\t%s\n' "$HY2_ETC/cert.pem"                  hy2-cert
+    printf '%s\t%s\n' "$HY2_ETC/key.pem"                   hy2-key
     local v u c
     for v in xray-acme xray-subscriptions xray-mask xray-media-portal; do
         printf '%s\t%s\n' "$NGINX_SITES_AVAILABLE/$v" "vhost-$v"
@@ -3513,6 +3542,20 @@ migration_uuid_check() {
     b=$("$JQ_BIN" -r '[.clients[]?.uuid] | map(select(.!=null)) | unique | join(",")' "$users" 2>/dev/null)
     [[ -n "$a" && "$a" == "$b" ]] || { core_err "UUID в users.json не совпадают с UUID старых inbound."; return 1; }
     return 0
+}
+
+# Diagnostic only: called when migration_uuid_check fails, never on success.
+# An unparsable backup config shows up as an empty BACKUP_CONFIG_UUIDS set.
+migration_uuid_diagnose() {
+    local old="$1" users="${2:-$USERS_FILE}" a b
+    printf 'Диагностика сверки UUID:\n' >&2
+    printf '  config backup exists=%s   users backup exists=%s   users current exists=%s\n' \
+        "$([[ -f "$old" ]] && echo yes || echo no)" \
+        "$([[ -f "${ROLLBACK_DIR:-}/xray/users.json" ]] && echo yes || echo no)" \
+        "$([[ -f "$users" ]] && echo yes || echo no)" >&2
+    a=$("$JQ_BIN" -r '[.inbounds[]?.settings.clients[]?.id] | map(select(.!=null)) | unique | join(",")' "$old" 2>/dev/null) || a=""
+    b=$("$JQ_BIN" -r '[.clients[]?.uuid] | map(select(.!=null)) | unique | join(",")' "$users" 2>/dev/null) || b=""
+    printf '  BACKUP_CONFIG_UUIDS=%s\n  BACKUP_USERS_UUIDS=%s\n' "$a" "$b" >&2
 }
 
 # CLEAN: explicit consequences. Backup is mandatory and happens before this.
@@ -4302,16 +4345,22 @@ if [[ "$MEDIA_ENABLED" == 1 ]]; then
     done
 fi
 REMOVALS=$(services_to_disable "$FINAL_TCP" "$FINAL_XHTTP" "$FINAL_HY2")
-if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 && -n "$REMOVALS" ]]; then
-    die "Внутренняя ошибка: MIGRATE не сохраняет существующие транспорты: $REMOVALS"
-fi
-if [[ -n "$REMOVALS" ]]; then
-    note ""
-    note "Будет ОТКЛЮЧЕНО (в итоговом наборе этих транспортов нет):"
-    for svc in $REMOVALS; do note "  - $svc"; done
-    read -rp "Подтвердить отключение и продолжить? [y/N]: " ans_replace
-    [[ "$ans_replace" == y || "$ans_replace" == Y ]] \
-        || die "Отменено: ни конфигурация, ни службы не изменены."
+if [[ "$MIGRATE" == 1 && "$EXISTING_ANY" == 1 ]]; then
+    # MIGRATE must not drop a transport that ALREADY ran. Disabling a service
+    # for a transport that never existed is harmless and must not block adding
+    # another transport on top of a valid existing one.
+    MIGRATE_REMOVALS=""
+    if [[ "$EXISTING_HY2" == 1 && "$FINAL_HY2" == 0 ]]; then
+        MIGRATE_REMOVALS="${MIGRATE_REMOVALS:+$MIGRATE_REMOVALS }hysteria-server"
+    fi
+    if [[ "$FINAL_TCP" == 0 && "$FINAL_XHTTP" == 0 ]] && \
+       [[ "$EXISTING_TCP" == 1 || "$EXISTING_XHTTP" == 1 ]]; then
+        MIGRATE_REMOVALS="${MIGRATE_REMOVALS:+$MIGRATE_REMOVALS }xray"
+    fi
+    if [[ -n "$MIGRATE_REMOVALS" ]]; then
+        die "Внутренняя ошибка: MIGRATE не сохраняет существующие транспорты: $MIGRATE_REMOVALS"
+    fi
+    note "MIGRATE сохраняет уже работающие транспорты; несуществующие службы не отключаются."
 fi
 SEL_TCP="$FINAL_TCP"; SEL_XHTTP="$FINAL_XHTTP"; SEL_HY2="$FINAL_HY2"
 TCP_PORT="$FINAL_TCP_PORT"; XHTTP_PORT="$FINAL_XHTTP_PORT"; HY2_PORT="$FINAL_HY2_PORT"
@@ -4360,8 +4409,10 @@ apply_migrate_mutations() {
         note "Миграция: пользователи импортированы из старого config.json."
     fi
     if [[ -f "$ROLLBACK_DIR/xray/config.json" && -f "$USERS_FILE" ]]; then
-        migration_uuid_check "$ROLLBACK_DIR/xray/config.json" "$USERS_FILE" \
-            || die "Сверка UUID старых inbound и users.json не прошла."
+        if ! migration_uuid_check "$ROLLBACK_DIR/xray/config.json" "$USERS_FILE"; then
+            migration_uuid_diagnose "$ROLLBACK_DIR/xray/config.json" "$USERS_FILE"
+            die "Сверка UUID старых inbound и users.json не прошла."
+        fi
     fi
     note "MIGRATE: пользователи, UUID, подписки и совместимые настройки сохранены."
 }

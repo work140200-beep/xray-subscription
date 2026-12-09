@@ -3057,6 +3057,27 @@ installer_owned_commands() {
 backup_manifest() {
     printf '%s\t%s\n' "$XRAY_ETC" xray "$HY2_ETC" hysteria "$SUBS_WEBROOT" subs-webroot
     printf '%s\t%s\n' "$MEDIA_PORTAL_DIR" media-portal
+    # Child paths must also be in the manifest: when the parent directory
+    # already existed, rollback has to unlink files/dirs created during the
+    # aborted install instead of leaving them behind partially.
+    printf '%s\t%s\n' "$XRAY_ETC/config.json"              xray-config
+    printf '%s\t%s\n' "$XRAY_ETC/users.json"               xray-users
+    printf '%s\t%s\n' "$XRAY_ETC/.keys"                    xray-keys
+    printf '%s\t%s\n' "$XRAY_ETC/.settings"                xray-settings
+    printf '%s\t%s\n' "$XRAY_ETC/lib.sh"                   xray-lib
+    printf '%s\t%s\n' "$XRAY_ETC/server-address"           xray-server-address
+    printf '%s\t%s\n' "$XRAY_ETC/subscription-domain"      xray-subscription-domain
+    printf '%s\t%s\n' "$XRAY_ETC/subscription-scheme"      xray-subscription-scheme
+    printf '%s\t%s\n' "$XRAY_ETC/subscriptions"            xray-subscriptions
+    printf '%s\t%s\n' "$XRAY_ETC/tls"                      xray-tls
+    printf '%s\t%s\n' "$XRAY_ETC/tls/fullchain.pem"        xray-tls-fullchain
+    printf '%s\t%s\n' "$XRAY_ETC/tls/privkey.pem"          xray-tls-privkey
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs"                 xray-tls-subs
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs/fullchain.pem"    xray-tls-subs-fullchain
+    printf '%s\t%s\n' "$XRAY_ETC/tls-subs/privkey.pem"     xray-tls-subs-privkey
+    printf '%s\t%s\n' "$HY2_ETC/config.yaml"               hy2-config
+    printf '%s\t%s\n' "$HY2_ETC/cert.pem"                  hy2-cert
+    printf '%s\t%s\n' "$HY2_ETC/key.pem"                   hy2-key
     local v u c
     for v in xray-acme xray-subscriptions xray-mask xray-media-portal; do
         printf '%s\t%s\n' "$NGINX_SITES_AVAILABLE/$v" "vhost-$v"
@@ -3125,6 +3146,20 @@ migration_uuid_check() {
     b=$("$JQ_BIN" -r '[.clients[]?.uuid] | map(select(.!=null)) | unique | join(",")' "$users" 2>/dev/null)
     [[ -n "$a" && "$a" == "$b" ]] || { core_err "UUID в users.json не совпадают с UUID старых inbound."; return 1; }
     return 0
+}
+
+# Diagnostic only: called when migration_uuid_check fails, never on success.
+# An unparsable backup config shows up as an empty BACKUP_CONFIG_UUIDS set.
+migration_uuid_diagnose() {
+    local old="$1" users="${2:-$USERS_FILE}" a b
+    printf 'Диагностика сверки UUID:\n' >&2
+    printf '  config backup exists=%s   users backup exists=%s   users current exists=%s\n' \
+        "$([[ -f "$old" ]] && echo yes || echo no)" \
+        "$([[ -f "${ROLLBACK_DIR:-}/xray/users.json" ]] && echo yes || echo no)" \
+        "$([[ -f "$users" ]] && echo yes || echo no)" >&2
+    a=$("$JQ_BIN" -r '[.inbounds[]?.settings.clients[]?.id] | map(select(.!=null)) | unique | join(",")' "$old" 2>/dev/null) || a=""
+    b=$("$JQ_BIN" -r '[.clients[]?.uuid] | map(select(.!=null)) | unique | join(",")' "$users" 2>/dev/null) || b=""
+    printf '  BACKUP_CONFIG_UUIDS=%s\n  BACKUP_USERS_UUIDS=%s\n' "$a" "$b" >&2
 }
 
 # CLEAN: explicit consequences. Backup is mandatory and happens before this.

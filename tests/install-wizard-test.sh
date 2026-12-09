@@ -154,7 +154,7 @@ for v in XRAY_ETC BIN_DIR XRAY_BIN_DIR HY2_ETC HY2_BIN SYSTEMD_SYSTEM LE_LIVE \
     xw_require_in "${!v-}" "$BASE" "$v"
 done
 [[ "${PATH%%:*}" == "$TEST_STUB_BIN" ]] || xw_abort "stub bin is not first in PATH: $PATH"
-for c in apt-get curl groupadd useradd systemctl nginx certbot xray hysteria sysctl; do
+for c in apt-get curl groupadd useradd systemctl nginx certbot xray hysteria sysctl runuser; do
     resolved=$(command -v "$c" 2>/dev/null || true)
     [[ "$resolved" == "$TEST_STUB_BIN/$c" ]] || xw_abort "$c resolved to [$resolved], expected stub"
 done
@@ -166,6 +166,10 @@ dns_a() { printf '%s\n' "${XW_A_RECORDS:-203.0.113.10}"; }
 dns_aaaa() { printf '%s\n' "${XW_AAAA_RECORDS:-}"; }
 verify_served_cert_after_issue() { printf 'stub TLS endpoint verification OK\n'; return 0; }
 verify_subs_url() { return 0; }
+# The isolated wizard has no real HTTPS listener at XW_PUBLIC_IP; the endpoint
+# probe is stubbed exactly like the subscription URL probe above.
+wait_for_tls_endpoint() { printf 'stub TLS endpoint probe OK\n'; return 0; }
+verify_external_tls() { return 0; }
 port_in_use() {
     local proto=$1 port=$2
     case "$port" in
@@ -192,8 +196,15 @@ printf 'systemctl %s\n' "$*" >> "$XW_TEST_LOG"
 cmd=$1; svc=${3:-$2}
 case "$cmd" in
   is-active) [[ "$(cat "$XW_TEST_STATE/$svc" 2>/dev/null)" == active ]] && exit 0 || exit 3 ;;
-  enable) echo enabled > "$XW_TEST_STATE/$svc"; exit 0 ;;
-  disable) echo disabled > "$XW_TEST_STATE/$svc"; exit 0 ;;
+  is-enabled) [[ "$(cat "$XW_TEST_STATE/$svc" 2>/dev/null)" == enabled || \
+                 "$(cat "$XW_TEST_STATE/$svc" 2>/dev/null)" == active ]] && exit 0 || exit 3 ;;
+  enable) if [[ "${2:-}" == --now ]]; then
+              echo active > "$XW_TEST_STATE/$svc"
+          else
+              echo enabled > "$XW_TEST_STATE/$svc"
+          fi
+          exit 0 ;;
+  disable) rm -f "$XW_TEST_STATE/$svc"; exit 0 ;;
   start)   echo active > "$XW_TEST_STATE/$svc"; exit 0 ;;
   restart) [[ "${XW_FAIL_RESTART:-0}" == 1 && "$svc" == xray ]] && exit 1
            echo active > "$XW_TEST_STATE/$svc"; exit 0 ;;
@@ -201,6 +212,23 @@ case "$cmd" in
   daemon-reload) exit 0 ;;
   *) exit 0 ;;
 esac
+STUB
+    # The installer verifies readability as xray using hard-coded production
+    # paths. In the isolated fixture those paths must resolve inside the
+    # scratch tree; the stub keeps the real assertion instead of bypassing it.
+    cat > "$stubbin/runuser" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -u && "${2:-}" == xray && "${3:-}" == -- && \
+      "${4:-}" == test && "${5:-}" == -r ]]; then
+    p=${6:-}
+    case "$p" in
+      /usr/local/etc/xray/config.json)        p="$XRAY_ETC/config.json" ;;
+      /usr/local/etc/xray/tls/fullchain.pem)  p="$TLS_DIR/fullchain.pem" ;;
+      /usr/local/etc/xray/tls/privkey.pem)    p="$TLS_DIR/privkey.pem" ;;
+    esac
+    [[ -r "$p" ]] && exit 0 || exit 1
+fi
+exit 0
 STUB
     cat > "$stubbin/nginx" <<'STUB'
 #!/usr/bin/env bash
@@ -213,6 +241,11 @@ STUB
     cat > "$stubbin/certbot" <<'STUB'
 #!/usr/bin/env bash
 printf 'certbot %s\n' "$*" >> "$XW_TEST_LOG"
+# Renewal dry-run has no -d domain; it is a separate mandatory check.
+if [[ "${1:-}" == renew ]]; then
+    [[ "${XW_CERTBOT_MODE:-ok}" != fail ]] || exit 1
+    exit 0
+fi
 domain=""; webroot=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -312,7 +345,7 @@ make_cert() {
     local domain=$1 cert=$2 key=$3
     mkdir -p "$(dirname "$cert")" "$(dirname "$key")"
     openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout "$key" -out "$cert" -days 30 \
+        -keyout "$key" -out "$cert" -days "${XW_CERT_DAYS:-30}" \
         -subj "/CN=$domain" -addext "subjectAltName=DNS:$domain" >/dev/null 2>&1
 }
 
@@ -358,17 +391,20 @@ setup_fixture() {
     export JQ_BIN="$JQ"
     export DOMAIN="test.example.com" SUBS_DOMAIN="subs.example.com"
     export MAIN_UUID="$XW_UUID" OTHER_UUID="22222222-2222-2222-2222-222222222222"
-    export MAIN_EMAIL="main@example.com" OTHER_EMAIL="second@example.com"
+    # The installer looks up the basic user by the literal name "main".
+    export MAIN_EMAIL="main" OTHER_EMAIL="second@example.com"
     export KEYS_FILE="$XRAY_ETC/.keys"
     export CERT_FILE="$LE_LIVE/$DOMAIN/fullchain.pem" KEY_FILE="$LE_LIVE/$DOMAIN/privkey.pem"
     export SUBS_CERT_FILE="$LE_LIVE/$SUBS_DOMAIN/fullchain.pem" SUBS_KEY_FILE="$LE_LIVE/$SUBS_DOMAIN/privkey.pem"
     make_cert "$DOMAIN" "$CERT_FILE" "$KEY_FILE"
     make_cert "$SUBS_DOMAIN" "$SUBS_CERT_FILE" "$SUBS_KEY_FILE"
+    # The installer reads .keys with "key: value" prefixes (shortsid, uuid,
+    # PrivateKey, Password); the bare key=value form was never parsed.
     cat > "$KEYS_FILE" <<EOF
-private_key=00000000000000000000000000000000
-public_key=11111111111111111111111111111111
-short_id=0123456789abcdef
-fingerprint=chrome
+shortsid: 0123456789abcdef
+uuid: $MAIN_UUID
+PrivateKey: 00000000000000000000000000000000
+Password: 11111111111111111111111111111111
 EOF
     cat > "$XRAY_ETC/users.json" <<EOF
 {"clients":[
@@ -457,18 +493,11 @@ write_managed_xhttp() {
   "streamSettings":{"network":"xhttp","security":"reality",
    "xhttpSettings":{"path":"/mask","host":"$DOMAIN","mode":"auto"},
    "realitySettings":{"show":false,"target":"127.0.0.1:8444","serverNames":["$DOMAIN"],
-    "privateKey":"00000000000000000000000000000000","shortIds":["0123456789abcdef"],"spiderX":"/"}}},
+    "privateKey":"00000000000000000000000000000000","shortIds":["0123456789abcdef"],"spiderX":"/"}}}],
  "outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}]}
 EOF
     chmod 640 "$CONFIG_FILE"
 }
-
-start_media_server() {
-    python3 -m http.server "$MEDIA_HTTP_PORT" --bind 127.0.0.1 --directory "$MEDIA_PORTAL_DIR" \
-        >/dev/null 2>&1 &
-    MEDIA_SERVER_PID=$!; sleep 0.3
-}
-stop_media_server() { [[ -n "${MEDIA_SERVER_PID:-}" ]] && kill "$MEDIA_SERVER_PID" 2>/dev/null || true; MEDIA_SERVER_PID=; }
 
 run_wizard() {
     local input="$1" log="$2" rc
@@ -544,10 +573,8 @@ run_wizard() {
 scenario_a() {
     setup_fixture fresh
     rm -rf "$XRAY_ETC" "$HY2_ETC"
-    start_media_server
     printf '%s' $'4\n\n1\ntest.example.com\nadmin@example.com\n\n443\n8443\n443\ny\ny\n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/a.log"; local rc=$?
-    stop_media_server
     assert_eq "$rc" "0" "A: wizard exits 0"
     assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "1" "A: sel_tcp=1"
     assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "A: sel_xhttp=1"
@@ -579,10 +606,8 @@ scenario_b() {
     write_settings
     write_acme_fixture 1 1
     write_managed_xhttp
-    start_media_server
     printf '%s' $'2,3\n\ntest.example.com\nadmin@example.com\nsubs.example.com\n\n443\ny\nm\ny\n' > "$WORK/input.txt"
     run_wizard "$WORK/input.txt" "$WORK/b.log"; local rc=$?
-    stop_media_server
     assert_eq "$rc" "0" "B: wizard exits 0"
     assert_eq "$(settings_get sel_tcp "$SETTINGS_FILE")" "0" "B: sel_tcp=0"
     assert_eq "$(settings_get sel_xhttp "$SETTINGS_FILE")" "1" "B: sel_xhttp=1"
@@ -728,6 +753,13 @@ EOF
 g_case() {
     local label="$1" input="$2" log="$3"
     local nginx_t_ok="$4" certbot_mode="$5" fail_restart="$6"
+    # A valid certificate is reused on reinstall; G2 must still reach the
+    # injected Certbot failure, so its fixture certificate has to be short-lived.
+    if [[ "$certbot_mode" == fail ]]; then
+        export XW_CERT_DAYS=5
+    else
+        export XW_CERT_DAYS=30
+    fi
     setup_fixture managed
     export XW_PORT_80=1 XW_PORT_8443=1
     export XW_NGINX_T_OK="$nginx_t_ok"

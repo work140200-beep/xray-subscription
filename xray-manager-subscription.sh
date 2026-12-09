@@ -3958,6 +3958,10 @@ note "3) Hysteria2 (QUIC, UDP)"
 note "4) Установить все три"
 note "0) Выход"
 read -rp "Введите комбинацию (например 1,3 или 4): " SELECTION
+if [[ "$SELECTION" == 0 ]]; then
+    note "Выход по запросу пользователя."
+    return 0
+fi
 if [[ "$EXISTING_ANY" == 1 ]]; then
     # Add mode is the default for a reinstall: the user is adding a transport,
     # not replacing the running set. The later MIGRATE/CLEAN choice decides

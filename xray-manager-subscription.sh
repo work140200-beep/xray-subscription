@@ -4764,6 +4764,7 @@ set -u
 source /usr/local/etc/xray/lib.sh
 
 ROOT_DIR="/usr/local/etc/xray"; BIN_DIR="/usr/local/bin"
+TLS_DIR="${TLS_DIR:-$ROOT_DIR/tls}"
 HY2_BIN="${HY2_BIN:-/usr/local/bin/hysteria}"
 SUBS_DIR="$ROOT_DIR/subscriptions"; SUBS_WEBROOT="/var/www/xray-subscriptions"
 SUBS_DOMAIN_FILE="$ROOT_DIR/subscription-domain"; SUBS_SCHEME_FILE="$ROOT_DIR/subscription-scheme"
@@ -4851,7 +4852,9 @@ add_hy2() {
     [[ -f "$TLS_DIR/fullchain.pem" && -f "$TLS_DIR/privkey.pem" ]] \
         || die "Нет TLS-материалов домена: сначала установите VLESS или выполните fixcert."
     local port hy2etc
-    port=$(settings_get hy2_port 2>/dev/null || true); port="${port:-443}"
+    port=$(settings_get hy2_port 2>/dev/null || true); port="${port:-0}"
+    # Fresh VLESS-only installs keep the unused UDP port encoded as 0.
+    [[ "$port" == 0 ]] && port=443
     [[ "$port" =~ ^[0-9]+$ ]] || die "Некорректный UDP-порт Hysteria2: $port"
     if declare -F port_in_use >/dev/null 2>&1 && port_in_use udp "$port"; then
         die "UDP-порт $port уже занят другой службой."

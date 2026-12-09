@@ -539,6 +539,8 @@ slice_menu() {
     assert_contains "menu offers addhy2" "add addhy2" "$src_menu"
     assert_contains "mm_add offers addhy2" "mm_add addhy2" "$(cat "$ROOT/xray-manager-subscription.sh")"
     assert_contains "xrayctl implements addhy2" "  addhy2)" "$(cat "$ROOT/xray-manager-subscription.sh")"
+    assert_contains "xrayctl defines TLS_DIR" 'TLS_DIR="${TLS_DIR:-$ROOT_DIR/tls}"' "$(cat "$ROOT/xray-manager-subscription.sh")"
+    assert_contains "addhy2 defaults zero UDP port to 443" 'port=443' "$(cat "$ROOT/xray-manager-subscription.sh")"
 
     # The main_menu() helper uses its own mm_add list; legacy items must keep
     # their exact relative positions and numbers, new items must come last.

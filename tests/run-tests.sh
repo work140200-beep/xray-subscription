@@ -536,6 +536,9 @@ slice_menu() {
     theme_menu=$(awk '/^cat > "\$TMP" <<.XRAY_MENU_EOF.$/{f=1;next} f&&/^XRAY_MENU_EOF$/{exit} f' "$ROOT/install-xray-menu-theme.sh")
     assert_eq "installer embeds current menu" "$src_menu" "$inst_menu"
     assert_eq "theme embeds current menu" "$src_menu" "$theme_menu"
+    assert_contains "menu offers addhy2" "add addhy2" "$src_menu"
+    assert_contains "mm_add offers addhy2" "mm_add addhy2" "$(cat "$ROOT/xray-manager-subscription.sh")"
+    assert_contains "xrayctl implements addhy2" "  addhy2)" "$(cat "$ROOT/xray-manager-subscription.sh")"
 
     # The main_menu() helper uses its own mm_add list; legacy items must keep
     # their exact relative positions and numbers, new items must come last.

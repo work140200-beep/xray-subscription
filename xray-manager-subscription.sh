@@ -128,6 +128,8 @@ main_menu() {
 
         # New functionality is added AFTER every legacy item; legacy names,
         # ordering and numbers (xray-check=18 … fixcert=21) never change.
+        mm_add addhy2         'добавить Hysteria2 (QUIC/UDP)'
+
         mm_section 'HOME MEDIA PORTAL'
         mm_add mediaportalstatus    'состояние медиапортала'
         mm_add mediaportalenable    'включить медиапортал'
@@ -2149,9 +2151,14 @@ media_portal_remove_owned_files() {
 
 # ── Port availability (P2): checked BEFORE any system change ──────────────────
 media_port_listening() {
-    local port="$1"
+    local port="$1" out=""
     if command -v ss >/dev/null 2>&1; then
-        ss -H -lnt 2>/dev/null | grep -q ":${port} " && return 0
+        out=$(ss -H -lnt 2>/dev/null || true)
+        # A working "ss" is authoritative: no matching line means the port is
+        # free. Falling through to netstat//dev/tcp would report a false
+        # conflict on hosts where another service already owns the port.
+        grep -q ":${port} " <<<"$out" && return 0
+        return 1
     fi
     if command -v netstat >/dev/null 2>&1; then
         netstat -lnt 2>/dev/null | grep -q ":${port} " && return 0
@@ -4806,6 +4813,80 @@ restart_hy2() {
     systemctl restart hysteria-server || die "Не удалось перезапустить hysteria-server."
 }
 
+# Install the Hysteria2 binary with the same release + SHA256 verification as
+# the setup wizard. Used by "addhy2" for a server installed without it.
+install_hy2_binary() {
+    [[ -x "$HY2_BIN" ]] && return 0
+    local version arch base tmp hashes expected actual
+    version=$(settings_get hy2_version 2>/dev/null || true); version="${version:-app/v2.14.0}"
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        armv7l|armv6l) arch=arm ;;
+        *) die "Неподдерживаемая архитектура: $(uname -m)" ;;
+    esac
+    base="https://github.com/apernet/hysteria/releases/download/${version}"
+    tmp=$(mktemp) || die "Не удалось создать временный файл."
+    hashes="${tmp}.hashes"
+    if ! curl -4 -fsSL -o "$tmp" "${base}/hysteria-linux-${arch}"; then
+        rm -f "$tmp" "$hashes"; die "Скачивание Hysteria2 не удалось."
+    fi
+    if ! curl -4 -fsSL -o "$hashes" "${base}/hashes.txt"; then
+        rm -f "$tmp" "$hashes"; die "Не удалось скачать hashes.txt."
+    fi
+    expected=$(awk -v n="hysteria-linux-${arch}" '$2 ~ ("/" n "$") || $2 == n {print $1; exit}' "$hashes")
+    actual=$(sha256sum "$tmp" | awk '{print $1}')
+    if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+        rm -f "$tmp" "$hashes"; die "SHA256 Hysteria2 не совпал."
+    fi
+    install -m 0755 "$tmp" "$HY2_BIN" || { rm -f "$tmp" "$hashes"; die "Не удалось установить hysteria."; }
+    rm -f "$tmp" "$hashes"
+    printf 'Hysteria2 %s: SHA256 совпадает.\n' "$version"
+}
+
+# Add Hysteria2 to an already installed server without touching the selected
+# VLESS transports, their ports, certificates or routing.
+add_hy2() {
+    [[ "$SEL_HY2" == 1 ]] && { printf 'Hysteria2 уже установлен.\n'; return 0; }
+    [[ -f "$TLS_DIR/fullchain.pem" && -f "$TLS_DIR/privkey.pem" ]] \
+        || die "Нет TLS-материалов домена: сначала установите VLESS или выполните fixcert."
+    local port hy2etc
+    port=$(settings_get hy2_port 2>/dev/null || true); port="${port:-443}"
+    [[ "$port" =~ ^[0-9]+$ ]] || die "Некорректный UDP-порт Hysteria2: $port"
+    if declare -F port_in_use >/dev/null 2>&1 && port_in_use udp "$port"; then
+        die "UDP-порт $port уже занят другой службой."
+    fi
+    hy2etc="${HY2_ETC:-/etc/hysteria}"
+    install_hy2_binary
+    mkdir -p "$hy2etc"
+    install -m 0600 "$TLS_DIR/fullchain.pem" "$hy2etc/cert.pem"
+    install -m 0600 "$TLS_DIR/privkey.pem" "$hy2etc/key.pem"
+    cat > /etc/systemd/system/hysteria-server.service <<'HY2UNIT'
+[Unit]
+Description=Hysteria2 Server (QUIC)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/hysteria server -c /etc/hysteria/config.yaml
+WorkingDirectory=/etc/hysteria
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+LimitNOFILE=infinity
+[Install]
+WantedBy=multi-user.target
+HY2UNIT
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable hysteria-server >/dev/null 2>&1 || true
+    settings_set sel_hy2 1
+    settings_set hy2_port "$port"
+    load_settings_from_file
+    sync_all_services || die "Не удалось сгенерировать конфигурации."
+    refresh_subs
+    restart_hy2
+    systemctl is-active --quiet hysteria-server || die "hysteria-server не активен после установки."
+    printf 'Hysteria2 установлен: UDP %s. Ссылки: xrayctl mainuser\n' "$port"
+}
+
 refresh_subs() {
     local file token
     [[ -d "$SUBS_DIR" ]] || return 0
@@ -5507,6 +5588,8 @@ NGINX_SUB_EOF
         refresh_subs
         printf 'Домен подписок: %s (vhost, TLS и URL проверены)\n' "$domain"
     fi ;;
+  addhy2)
+    add_hy2 ;;
   hy2sync)
     [[ "$SEL_HY2" == 1 ]] || { printf 'Hysteria2 не установлен.\n'; exit 0; }
     sync_all_services; restart_hy2 ;;
@@ -5537,7 +5620,7 @@ NGINX_SUB_EOF
     xray_access_setup
     restart_xray; restart_hy2; refresh_subs; printf 'Сертификат обновлён.\n' ;;
   note_menu) printf '1) Новый shortId\n2) Fingerprint\n' ;;
-  menu|*) printf 'xrayctl: mainuser newuser rmuser userlist sharelink setcascade unsetcascade routingmode disable_routing setmask setdomain subscription setsubdomain hy2sync hy2restart renewgeo xray-check fixcert\n' ;;
+  menu|*) printf 'xrayctl: addhy2 mainuser newuser rmuser userlist sharelink setcascade unsetcascade routingmode disable_routing setmask setdomain subscription setsubdomain hy2sync hy2restart renewgeo xray-check fixcert\n' ;;
 esac
 XRAYCTL_EOF
 chmod 755 "$BIN_DIR/xrayctl"
@@ -5656,6 +5739,8 @@ while true; do
 
     # New functionality is added AFTER all legacy sections; legacy item numbers
     # and ordering are never changed.
+    add addhy2          'добавить Hysteria2 (QUIC/UDP)'
+
     section 'HOME MEDIA PORTAL'
     add mediaportalstatus 'состояние медиапортала'
     add mediaportalenable 'включить медиапортал'

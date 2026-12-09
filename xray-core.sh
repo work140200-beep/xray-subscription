@@ -1753,9 +1753,14 @@ media_portal_remove_owned_files() {
 
 # ── Port availability (P2): checked BEFORE any system change ──────────────────
 media_port_listening() {
-    local port="$1"
+    local port="$1" out=""
     if command -v ss >/dev/null 2>&1; then
-        ss -H -lnt 2>/dev/null | grep -q ":${port} " && return 0
+        out=$(ss -H -lnt 2>/dev/null || true)
+        # A working "ss" is authoritative: no matching line means the port is
+        # free. Falling through to netstat//dev/tcp would report a false
+        # conflict on hosts where another service already owns the port.
+        grep -q ":${port} " <<<"$out" && return 0
+        return 1
     fi
     if command -v netstat >/dev/null 2>&1; then
         netstat -lnt 2>/dev/null | grep -q ":${port} " && return 0

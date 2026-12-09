@@ -94,6 +94,8 @@ while true; do
 
     # New functionality is added AFTER all legacy sections; legacy item numbers
     # and ordering are never changed.
+    add addhy2          'добавить Hysteria2 (QUIC/UDP)'
+
     section 'HOME MEDIA PORTAL'
     add mediaportalstatus 'состояние медиапортала'
     add mediaportalenable 'включить медиапортал'
